@@ -1,0 +1,135 @@
+// confdemo: build a configuration from defaults, an INI file, a .env file,
+// the environment and --set overrides, then show every setting with its
+// origin (secrets masked) and every problem.
+//
+//     confdemo [--ini FILE] [--env FILE] [--set NAME=VALUE]... [--sample | --markdown]
+//
+// Environment variables starting with DEMO_ are settings: DEMO_LOG__LEVEL
+// is log.level. Exit status: 0, 1 when the configuration has errors, 2 for
+// a usage or read error.
+
+use silt::Schema
+use silt::ValueType
+
+fn schema() -> Schema {
+    var s = silt::new_schema()
+    let name = silt::field(&mut s, "name", ValueType::Str, "Name the service reports.")
+    silt::field_default(&mut s, name, "confdemo")
+    let host = silt::field(&mut s, "server.host", ValueType::Str, "Address to listen on.")
+    silt::field_default(&mut s, host, "127.0.0.1")
+    let port = silt::field(&mut s, "server.port", ValueType::Int, "Port to listen on.")
+    silt::field_range(&mut s, port, 1, 65535)
+    silt::field_default(&mut s, port, "8000")
+    silt::field_alias(&mut s, port, "server.http_port")
+    let workers = silt::field(&mut s, "server.workers", ValueType::Int, "Worker threads.")
+    silt::field_range(&mut s, workers, 1, 64)
+    silt::field_default(&mut s, workers, "4")
+    let timeout = silt::field(&mut s, "server.timeout", ValueType::Duration, "Request timeout.")
+    silt::field_range(&mut s, timeout, 1000, 600000)
+    silt::field_default(&mut s, timeout, "30s")
+    let body = silt::field(&mut s, "server.max_body", ValueType::Size, "Largest request body.")
+    silt::field_default(&mut s, body, "1MiB")
+    let level = silt::field(&mut s, "log.level", ValueType::Enum, "Least severe message logged.")
+    silt::field_allowed(&mut s, level, "debug, info, warn, error")
+    silt::field_default(&mut s, level, "warn")
+    let color = silt::field(&mut s, "log.color", ValueType::Bool, "Colour log lines.")
+    silt::field_default(&mut s, color, "false")
+    let url = silt::field(&mut s, "db.url", ValueType::Str, "Database URL.")
+    silt::field_required(&mut s, url)
+    let pw = silt::field(&mut s, "db.password", ValueType::Str, "Database password.")
+    silt::field_required(&mut s, pw)
+    silt::field_secret(&mut s, pw)
+    let ttl = silt::field(&mut s, "cache.ttl", ValueType::Duration, "How long cached pages live.")
+    silt::field_default(&mut s, ttl, "1m")
+    let peers = silt::field(&mut s, "cluster.peers", ValueType::List, "Other nodes, comma-separated.")
+    return s
+}
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: confdemo [--ini FILE] [--env FILE] [--set NAME=VALUE]... [--sample | --markdown]\n")
+    return 2
+}
+
+fn main() -> i32 {
+    let s = schema()
+    var src = silt::sources()
+    src.env_prefix = std::bytes_from_str("DEMO_")
+    src.skip_missing = false
+    var i = 1
+    while i < args::count() {
+        var a: bytes = seq_new()
+        let got = args::get(i, &mut a)
+        if std::bytes_eq_str(&a, "--sample") || std::bytes_eq_str(&a, "--markdown") {
+            var out: bytes = seq_new()
+            if std::bytes_eq_str(&a, "--sample") {
+                silt::sample_ini(&s, &mut out)
+            } else {
+                silt::markdown_table(&s, "DEMO_", &mut out)
+            }
+            let w = fs::write_all(1, &out)
+            return 0
+        }
+        if i + 1 >= args::count() {
+            return usage()
+        }
+        var v: bytes = seq_new()
+        let got2 = args::get(i + 1, &mut v)
+        if std::bytes_eq_str(&a, "--ini") {
+            src.ini_path = v
+        } else if std::bytes_eq_str(&a, "--env") {
+            src.dotenv_path = v
+        } else if std::bytes_eq_str(&a, "--set") {
+            push(src.overrides, v)
+        } else {
+            return usage()
+        }
+        i += 2
+    }
+
+    var env = silt::new_config()
+    match silt::environ() {
+        Ok(e) => { env = e }
+        Err(e) => { }
+    }
+    match silt::load_layered(&s, &src, &env) {
+        Ok(cfg) => {
+            var out: bytes = seq_new()
+            std::append_str(&mut out, "Settings:\n")
+            silt::dump(&cfg, &s, &mut out)
+            let problems = silt::validate(&s, &cfg)
+            var errors = 0
+            if len(problems) > 0 {
+                std::append_str(&mut out, "\nProblems:\n")
+                errors = silt::render_problems(&problems, &mut out)
+            }
+            if errors == 0 {
+                // Typed reads cannot fail now; the fallbacks are never used.
+                let port = silt::get_i64_or(&cfg, "server.port", 0)
+                let timeout = silt::get_duration_ms_or(&cfg, "server.timeout", 0)
+                let body = silt::get_size_bytes_or(&cfg, "server.max_body", 0)
+                let level = silt::get_enum_or(&cfg, "log.level", "debug, info, warn, error", 0)
+                std::append_str(&mut out, "\nListening on port ")
+                std::append_i64_decimal(&mut out, port)
+                std::append_str(&mut out, ", timeout ")
+                std::append_i64_decimal(&mut out, timeout)
+                std::append_str(&mut out, " ms, bodies up to ")
+                std::append_i64_decimal(&mut out, body)
+                std::append_str(&mut out, " bytes, log level #")
+                std::append_i64_decimal(&mut out, level as i64)
+                push(out, '\n')
+            }
+            let w = fs::write_all(1, &out)
+            if errors > 0 {
+                return 1
+            }
+            return 0
+        }
+        Err(e) => {
+            var msg = std::bytes_from_str("confdemo: ")
+            silt::render_error(&e, &mut msg)
+            push(msg, '\n')
+            let w = fs::write_all(2, &msg)
+            return 2
+        }
+    }
+}

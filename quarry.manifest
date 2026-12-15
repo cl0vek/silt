@@ -1,0 +1,14 @@
+name:silt
+version:0.1.0
+description:Application configuration: INI (format-preserving editing), .env, Java .properties and environment variables in one ordered store with origins, layering, typed access, schemas with validation, and generated samples and docs.
+license:MIT OR Apache-2.0
+category:utilities
+category:cli-tools
+keyword:config
+keyword:configuration
+keyword:ini
+keyword:dotenv
+keyword:properties
+keyword:environment
+keyword:settings
+keyword:validation

@@ -1,0 +1,3244 @@
+// Tests for Silt. Run from the package directory (the layering tests read
+// files in tests/data/):
+//
+//     cave test tests/silt_test.cave --dep silt=src
+//
+// Most tests read a source and compare a compact rendering of the result:
+// settings as `name=value` joined by `|` (a bare flag as `name!`, a newline
+// in a value as `\n`), or `ERR ` and the rendered error.
+
+use std::Option
+use std::Result
+use silt::Config
+use silt::IniFile
+use silt::IniOptions
+use silt::DotenvOptions
+use silt::Schema
+use silt::Error
+use silt::ValueType
+use silt::Duplicates
+use silt::Quotes
+use silt::Undefined
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// Compare and print both sides when they differ (a failing test's output is
+// shown).
+fn same(got: &bytes, want: &str) -> bool {
+    if std::bytes_eq_str(got, want) {
+        return true
+    }
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "got:  ")
+    std::append_bytes(&mut msg, got)
+    std::append_str(&mut msg, "\nwant: ")
+    std::append_str(&mut msg, want)
+    print(&msg)
+    return false
+}
+
+fn same_i64(got: i64, want: i64) -> bool {
+    if got == want {
+        return true
+    }
+    print(got)
+    return false
+}
+
+fn show_value(out: &mut bytes, v: &[u8]) {
+    for c in v {
+        if c == '\n' {
+            std::append_str(out, "\\n")
+        } else if c == '\r' {
+            std::append_str(out, "\\r")
+        } else if c == '\t' {
+            std::append_str(out, "\\t")
+        } else {
+            push(out, c)
+        }
+    }
+}
+
+fn render(cfg: &Config) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..len(cfg.entries) {
+        if i > 0 {
+            push(out, '|')
+        }
+        var name: bytes = seq_new()
+        let ok = silt::entry_name(cfg, i, &mut name)
+        std::append_bytes(&mut out, &name)
+        let e = &cfg.entries[i]
+        if e.flag {
+            push(out, '!')
+        } else {
+            push(out, '=')
+            show_value(&mut out, &e.value)
+        }
+    }
+    return out
+}
+
+fn render_err(e: &Error) -> bytes {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "ERR ")
+    silt::render_error(e, &mut out)
+    return out
+}
+
+fn ini_with(text: &str, o: &IniOptions) -> bytes {
+    let data = std::bytes_from_str(text)
+    match silt::ini_load(&data, "t.ini", o) {
+        Ok(cfg) => { return render(&cfg) }
+        Err(e) => { return render_err(&e) }
+    }
+}
+
+fn ini(text: &str) -> bytes {
+    let o = silt::ini_options()
+    return ini_with(text, &o)
+}
+
+fn py(text: &str) -> bytes {
+    let o = silt::ini_options_python()
+    return ini_with(text, &o)
+}
+
+fn git(text: &str) -> bytes {
+    let o = silt::ini_options_git()
+    return ini_with(text, &o)
+}
+
+fn doc_with(text: &str, o: &IniOptions) -> IniFile {
+    let data = std::bytes_from_str(text)
+    match silt::ini_parse(&data, "t.ini", o) {
+        Ok(d) => { return d }
+        Err(e) => {
+            let r = render_err(&e)
+            print(&r)
+            return silt::ini_new(o)
+        }
+    }
+}
+
+fn doc(text: &str) -> IniFile {
+    let o = silt::ini_options()
+    return doc_with(text, &o)
+}
+
+fn written(d: &IniFile) -> bytes {
+    var out: bytes = seq_new()
+    silt::ini_write(d, &mut out)
+    return out
+}
+
+fn no_env() -> Config {
+    return silt::new_config()
+}
+
+fn env_of(text: &str) -> Config {
+    // `text` holds NAME=VALUE entries separated by `;`.
+    var data = std::bytes_from_str(text)
+    for i in 0..len(data) {
+        if data[i] == ';' {
+            data[i] = 0
+        }
+    }
+    return silt::env_parse(&data)
+}
+
+fn dotenv_full(text: &str, o: &DotenvOptions, env: &Config) -> bytes {
+    let data = std::bytes_from_str(text)
+    match silt::dotenv_load(&data, ".env", o, env) {
+        Ok(cfg) => { return render(&cfg) }
+        Err(e) => { return render_err(&e) }
+    }
+}
+
+fn dotenv(text: &str) -> bytes {
+    let o = silt::dotenv_options()
+    let env = no_env()
+    return dotenv_full(text, &o, &env)
+}
+
+fn dotenv_env(text: &str, env_text: &str) -> bytes {
+    let o = silt::dotenv_options()
+    let env = env_of(env_text)
+    return dotenv_full(text, &o, &env)
+}
+
+fn props_with(data: &[u8], latin1: bool) -> bytes {
+    match silt::properties_load(data, "t.properties", latin1) {
+        Ok(cfg) => { return render(&cfg) }
+        Err(e) => { return render_err(&e) }
+    }
+}
+
+fn props(text: &str) -> bytes {
+    let data = std::bytes_from_str(text)
+    return props_with(&data, false)
+}
+
+fn cfg_of(text: &str) -> Config {
+    let data = std::bytes_from_str(text)
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "app.ini", &o) {
+        Ok(cfg) => { return cfg }
+        Err(e) => {
+            let r = render_err(&e)
+            print(&r)
+            return silt::new_config()
+        }
+    }
+}
+
+fn get(cfg: &Config, name: &str) -> bytes {
+    var out: bytes = seq_new()
+    if !silt::get(cfg, name, &mut out) {
+        std::append_str(&mut out, "<absent>")
+    }
+    return out
+}
+
+fn origin(cfg: &Config, name: &str) -> bytes {
+    var out: bytes = seq_new()
+    if !silt::origin(cfg, name, &mut out) {
+        std::append_str(&mut out, "<absent>")
+    }
+    return out
+}
+
+fn opt_i64(v: Option<i64>) -> i64 {
+    match v {
+        Some(x) => { return x }
+        None => { return -999 }
+    }
+}
+
+// Split `s` at `|` into items.
+fn split(s: &str) -> [bytes] {
+    var out: [bytes] = seq_new()
+    var cur: bytes = seq_new()
+    for c in s {
+        if c == '|' {
+            push(out, cur)
+            cur = seq_new()
+        } else {
+            push(cur, c)
+        }
+    }
+    push(out, cur)
+    return out
+}
+
+fn b(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn dur(s: &str) -> i64 {
+    let v = b(s)
+    return opt_i64(silt::parse_duration_ms(&v))
+}
+
+fn size(s: &str) -> i64 {
+    let v = b(s)
+    return opt_i64(silt::parse_size_bytes(&v))
+}
+
+fn int(s: &str) -> i64 {
+    let v = b(s)
+    return opt_i64(silt::parse_i64(&v))
+}
+
+fn boolean(s: &str) -> i32 {
+    let v = b(s)
+    match silt::parse_bool(&v) {
+        Some(x) => {
+            if x {
+                return 1
+            }
+            return 0
+        }
+        None => { return -1 }
+    }
+}
+
+fn list(s: &str) -> bytes {
+    let v = b(s)
+    var items: [bytes] = seq_new()
+    var out: bytes = seq_new()
+    if !silt::parse_list(&v, &mut items) {
+        std::append_str(&mut out, "BAD:")
+    }
+    for i in 0..len(items) {
+        if i > 0 {
+            push(out, '|')
+        }
+        push(out, '<')
+        std::append_bytes(&mut out, &items[i])
+        push(out, '>')
+    }
+    return out
+}
+
+fn err_text(r: Result<i64, Error>) -> bytes {
+    var out: bytes = seq_new()
+    match r {
+        Ok(v) => {
+            std::append_str(&mut out, "ok ")
+            std::append_i64_decimal(&mut out, v)
+        }
+        Err(e) => { silt::render_error(&e, &mut out) }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+
+fn test_store_set_and_get() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "server.port", "8080")
+    silt::set(&mut cfg, "name", "demo")
+    let p = get(&cfg, "server.port")
+    let n = get(&cfg, "name")
+    return same(&p, "8080") && same(&n, "demo") && silt::count(&cfg) == 2
+}
+
+fn test_store_missing_is_absent() -> bool {
+    let cfg = silt::new_config()
+    let v = get(&cfg, "nope")
+    return same(&v, "<absent>") && !silt::has(&cfg, "nope")
+}
+
+fn test_store_set_splits_at_last_dot() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a.b.c", "1")
+    let e = &cfg.entries[0]
+    return std::bytes_eq_str(&e.section, "a.b") && std::bytes_eq_str(&e.key, "c")
+}
+
+fn test_store_replace_keeps_place() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a", "1")
+    silt::set(&mut cfg, "b", "2")
+    silt::set(&mut cfg, "a", "3")
+    let r = render(&cfg)
+    return same(&r, "a=3|b=2")
+}
+
+fn test_store_find_and_find_in() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "x.y", "1")
+    let n = b("x.y")
+    let s = b("x")
+    let k = b("y")
+    return silt::find(&cfg, &n) == 0 && silt::find_in(&cfg, &s, &k) == 0 && silt::find(&cfg, &s) == -1
+}
+
+fn test_store_get_in() -> bool {
+    let cfg = cfg_of("[db]\nhost = h\n")
+    var out: bytes = seq_new()
+    let ok = silt::get_in(&cfg, "db", "host", &mut out)
+    var miss: bytes = seq_new()
+    let no = silt::get_in(&cfg, "db", "port", &mut miss)
+    return ok && same(&out, "h") && !no && len(miss) == 0
+}
+
+fn test_store_remove() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a", "1")
+    silt::set(&mut cfg, "b", "2")
+    silt::set(&mut cfg, "c", "3")
+    let r1 = silt::remove(&mut cfg, "b")
+    let r2 = silt::remove(&mut cfg, "b")
+    let r = render(&cfg)
+    let c = get(&cfg, "c")
+    return r1 && !r2 && same(&r, "a=1|c=3") && same(&c, "3")
+}
+
+fn test_store_remove_bytes_first_and_last() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a", "1")
+    silt::set(&mut cfg, "b", "2")
+    silt::set(&mut cfg, "c", "3")
+    let a = b("a")
+    let c = b("c")
+    let r1 = silt::remove_bytes(&mut cfg, &a)
+    let r2 = silt::remove_bytes(&mut cfg, &c)
+    let r = render(&cfg)
+    return r1 && r2 && same(&r, "b=2") && silt::find(&cfg, &a) == -1
+}
+
+fn test_store_origin_program() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a", "1")
+    let o = origin(&cfg, "a")
+    return same(&o, "program")
+}
+
+fn test_store_origin_file_line() -> bool {
+    let cfg = cfg_of("; c\n[server]\n\nport = 1\n")
+    let o = origin(&cfg, "server.port")
+    return same(&o, "app.ini:4")
+}
+
+fn test_store_origin_absent() -> bool {
+    let cfg = silt::new_config()
+    let o = origin(&cfg, "x")
+    return same(&o, "<absent>")
+}
+
+fn test_store_entry_functions_reject_bad_index() -> bool {
+    let cfg = cfg_of("a = 1\n")
+    var out: bytes = seq_new()
+    return !silt::entry_value(&cfg, -1, &mut out) && !silt::entry_value(&cfg, 5, &mut out) && !silt::entry_name(&cfg, 1, &mut out) && !silt::entry_origin(&cfg, -7, &mut out) && len(out) == 0
+}
+
+fn test_store_set_from_with_source() -> bool {
+    var cfg = silt::new_config()
+    let src = b("db.conf")
+    let id = silt::add_source(&mut cfg, &src)
+    let again = silt::add_source(&mut cfg, &src)
+    let s = b("db")
+    let k = b("user")
+    let v = b("root")
+    let at = silt::set_from(&mut cfg, &s, &k, &v, id, 7, false)
+    let o = origin(&cfg, "db.user")
+    return id == again && at == 0 && same(&o, "db.conf:7")
+}
+
+fn test_store_unknown_source_id_has_empty_origin() -> bool {
+    var cfg = silt::new_config()
+    let s = b("")
+    let k = b("k")
+    let v = b("v")
+    let at = silt::set_from(&mut cfg, &s, &k, &v, 42, 0, false)
+    let o = origin(&cfg, "k")
+    return same(&o, "")
+}
+
+fn test_store_sections_in_order() -> bool {
+    let cfg = cfg_of("top = 1\n[b]\nx = 1\n[a]\ny = 2\n[b]\nz = 3\n")
+    let s = silt::sections(&cfg)
+    return len(s) == 3 && std::bytes_eq_str(&s[0], "") && std::bytes_eq_str(&s[1], "b") && std::bytes_eq_str(&s[2], "a")
+}
+
+fn test_store_keys_of_section() -> bool {
+    let cfg = cfg_of("[b]\nx = 1\n[a]\ny = 2\n[b]\nz = 3\n")
+    let k = silt::keys(&cfg, "b")
+    let none = silt::keys(&cfg, "c")
+    return len(k) == 2 && std::bytes_eq_str(&k[0], "x") && std::bytes_eq_str(&k[1], "z") && len(none) == 0
+}
+
+fn test_store_iteration_in_file_order() -> bool {
+    let cfg = cfg_of("[s]\nc = 1\na = 2\nb = 3\n")
+    let r = render(&cfg)
+    return same(&r, "s.c=1|s.a=2|s.b=3")
+}
+
+fn test_store_merge_overrides_and_appends() -> bool {
+    var base = cfg_of("[s]\na = 1\nb = 2\n")
+    let top_data = b("s.b=20\ns.c=30\n")
+    match silt::properties_load(&top_data, "top.properties", false) {
+        Ok(top) => {
+            silt::merge(&mut base, &top)
+            let r = render(&base)
+            let ob = origin(&base, "s.b")
+            let oa = origin(&base, "s.a")
+            return same(&r, "s.a=1|s.b=20|s.c=30") && same(&ob, "top.properties:1") && same(&oa, "app.ini:2")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_store_merge_empty() -> bool {
+    var base = cfg_of("a = 1\n")
+    let top = silt::new_config()
+    silt::merge(&mut base, &top)
+    let r = render(&base)
+    return same(&r, "a=1")
+}
+
+fn test_store_ignore_case() -> bool {
+    var cfg = cfg_of("[Server]\nPort = 1\n")
+    let before = silt::has(&cfg, "server.port")
+    silt::set_ignore_case(&mut cfg, true)
+    let after = get(&cfg, "SERVER.PORT")
+    silt::set(&mut cfg, "server.PORT", "2")
+    let r = render(&cfg)
+    return !before && same(&after, "1") && same(&r, "Server.Port=2")
+}
+
+fn test_store_ignore_case_earlier_wins() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a", "1")
+    silt::set(&mut cfg, "A", "2")
+    silt::set_ignore_case(&mut cfg, true)
+    let v = get(&cfg, "a")
+    return same(&v, "1") && silt::count(&cfg) == 2
+}
+
+fn test_store_ignore_case_off_again() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "Key", "1")
+    silt::set_ignore_case(&mut cfg, true)
+    silt::set_ignore_case(&mut cfg, false)
+    return silt::has(&cfg, "Key") && !silt::has(&cfg, "key")
+}
+
+fn test_store_is_flag() -> bool {
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    let data = b("[mysqld]\nskip-networking\nport = 1\n")
+    match silt::ini_load(&data, "my.cnf", &o) {
+        Ok(cfg) => {
+            return silt::is_flag(&cfg, "mysqld.skip-networking") && !silt::is_flag(&cfg, "mysqld.port") && !silt::is_flag(&cfg, "none")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_store_set_bytes_with_nul_and_invalid_utf8() -> bool {
+    var cfg = silt::new_config()
+    var name = b("a.b")
+    var value: bytes = seq_new()
+    push(value, 0)
+    push(value, 255)
+    push(value, 'x')
+    silt::set_bytes(&mut cfg, &name, &value)
+    var out: bytes = seq_new()
+    let ok = silt::get(&cfg, "a.b", &mut out)
+    return ok && len(out) == 3 && out[0] == 0 && out[1] == 255
+}
+
+fn test_store_many_settings() -> bool {
+    var cfg = silt::new_config()
+    for i in 0..5000 {
+        var name = b("s.k")
+        std::append_i64_decimal(&mut name, i as i64)
+        var v: bytes = seq_new()
+        std::append_i64_decimal(&mut v, (i * 2) as i64)
+        silt::set_bytes(&mut cfg, &name, &v)
+    }
+    let v = get(&cfg, "s.k4321")
+    return silt::count(&cfg) == 5000 && same(&v, "8642")
+}
+
+fn test_store_set_empty_name_parts() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, ".x", "1")
+    silt::set(&mut cfg, "y.", "2")
+    let a = get(&cfg, ".x")
+    let c = get(&cfg, "y.")
+    return same(&a, "1") && same(&c, "2")
+}
+
+// ---------------------------------------------------------------------------
+// Parsing values
+// ---------------------------------------------------------------------------
+
+fn test_bool_words() -> bool {
+    return boolean("true") == 1 && boolean("YES") == 1 && boolean("On") == 1 && boolean("1") == 1 && boolean("false") == 0 && boolean("no") == 0 && boolean("OFF") == 0 && boolean("0") == 0
+}
+
+fn test_bool_trims_whitespace() -> bool {
+    return boolean("  true \t") == 1 && boolean(" off\n") == 0
+}
+
+fn test_bool_rejects_others() -> bool {
+    return boolean("") == -1 && boolean("y") == -1 && boolean("2") == -1 && boolean("truth") == -1 && boolean("t rue") == -1 && boolean("enabled") == -1
+}
+
+fn test_i64_decimal() -> bool {
+    return int("0") == 0 && int("42") == 42 && int("-17") == -17 && int("+5") == 5 && int(" 12 ") == 12
+}
+
+fn test_i64_hex() -> bool {
+    return int("0x1F") == 31 && int("0Xff") == 255 && int("-0x10") == -16
+}
+
+fn test_i64_limits() -> bool {
+    return int("9223372036854775807") == silt::i64_max() && int("-9223372036854775808") == silt::i64_min() && int("0x7fffffffffffffff") == silt::i64_max()
+}
+
+fn test_i64_overflow_is_none() -> bool {
+    return int("9223372036854775808") == -999 && int("-9223372036854775809") == -999 && int("0x8000000000000000") == -999 && int("99999999999999999999999") == -999
+}
+
+fn test_i64_rejects_garbage() -> bool {
+    return int("") == -999 && int("-") == -999 && int("0x") == -999 && int("1.5") == -999 && int("12a") == -999 && int("1 2") == -999 && int("--1") == -999 && int("1_000") == -999
+}
+
+fn test_f64_values() -> bool {
+    let a = b(" 2.5 ")
+    let c = b("-1e3")
+    var ok = true
+    match silt::parse_f64(&a) {
+        Some(v) => { ok = ok && v == 2.5 }
+        None => { ok = false }
+    }
+    match silt::parse_f64(&c) {
+        Some(v) => { ok = ok && v == -1000.0 }
+        None => { ok = false }
+    }
+    return ok
+}
+
+fn test_f64_rejects() -> bool {
+    let bad = split("|abc|1.2.3|nan|inf|1e")
+    for i in 0..6 {
+        let v = &bad[i]
+        match silt::parse_f64(v) {
+            Some(x) => { return false }
+            None => { }
+        }
+    }
+    return true
+}
+
+fn test_duration_units() -> bool {
+    return dur("250ms") == 250 && dur("30s") == 30000 && dur("5m") == 300000 && dur("2h") == 7200000 && dur("1d") == 86400000 && dur("1w") == 604800000
+}
+
+fn test_duration_compound() -> bool {
+    return dur("1h30m") == 5400000 && dur("1m 30s") == 90000 && dur("1h 2m 3s 4ms") == 3723004
+}
+
+fn test_duration_fraction_and_case() -> bool {
+    return dur("1.5h") == 5400000 && dur("0.5s") == 500 && dur("1.0005s") == 1001 && dur("10S") == 10000 && dur("3MS") == 3
+}
+
+fn test_duration_space_before_unit() -> bool {
+    return dur("30 s") == 30000 && dur(" 2 m ") == 120000
+}
+
+fn test_duration_zero() -> bool {
+    return dur("0") == 0 && dur("0s") == 0 && dur("0.0ms") == 0
+}
+
+fn test_duration_rejects() -> bool {
+    return dur("") == -999 && dur("10") == -999 && dur("-5s") == -999 && dur("5x") == -999 && dur("s") == -999 && dur("1.s") == -999 && dur("1h30") == -999 && dur("1e3s") == -999
+}
+
+fn test_duration_overflow() -> bool {
+    return dur("9999999999999999w") == -999 && dur("106751991168d") == -999 && dur("106751991167d") == 9223372036828800000 && dur("106751991167d 1d") == -999
+}
+
+fn test_size_binary_units() -> bool {
+    return size("512") == 512 && size("64k") == 65536 && size("64K") == 65536 && size("10MiB") == 10485760 && size("1g") == 1073741824 && size("2Ti") == 2199023255552
+}
+
+fn test_size_decimal_units() -> bool {
+    return size("10MB") == 10000000 && size("1kB") == 1000 && size("3GB") == 3000000000 && size("1b") == 1 && size("7B") == 7
+}
+
+fn test_size_fraction_and_space() -> bool {
+    return size("1.5k") == 1536 && size("0.5 MiB") == 524288 && size(" 2 KB ") == 2000
+}
+
+fn test_size_rejects() -> bool {
+    return size("") == -999 && size("k") == -999 && size("-1k") == -999 && size("10 q") == -999 && size("10kbits") == -999 && size("1.5.5") == -999
+}
+
+fn test_size_limits() -> bool {
+    return size("7EiB") == 8070450532247928832 && size("8EiB") == -999 && size("9223372036854775807") == silt::i64_max()
+}
+
+fn test_list_plain() -> bool {
+    let a = list("a, b ,c")
+    let e = list("   ")
+    let one = list("x")
+    return same(&a, "<a>|<b>|<c>") && same(&e, "") && same(&one, "<x>")
+}
+
+fn test_list_empty_items_and_trailing_comma() -> bool {
+    let a = list("a,,b")
+    let t = list("a, b,")
+    return same(&a, "<a>|<>|<b>") && same(&t, "<a>|<b>")
+}
+
+fn test_list_quoted() -> bool {
+    let a = list("\"a, b\", 'c,d', \"q\\\"x\\\\\"")
+    return same(&a, "<a, b>|<c,d>|<q\"x\\>")
+}
+
+fn test_list_bad() -> bool {
+    let a = list("\"open, b")
+    let c = list("\"a\" b, c")
+    let d = list("'x")
+    return same(&a, "BAD:") && same(&c, "BAD:") && same(&d, "BAD:")
+}
+
+fn test_list_item_round_trip() -> bool {
+    let items = split("plain|| lead|a,b|q\"t|back\\slash|it's|new\nline")
+    var text: bytes = seq_new()
+    for i in 0..8 {
+        let it = &items[i]
+        silt::append_list_item(&mut text, it)
+    }
+    var back: [bytes] = seq_new()
+    let ok = silt::parse_list(&text, &mut back)
+    if !ok || len(back) != 8 {
+        return false
+    }
+    for i in 0..8 {
+        if !std::bytes_eq(&back[i], &items[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Typed access
+// ---------------------------------------------------------------------------
+
+fn typed() -> Config {
+    return cfg_of("[server]\nport = 8080\nbad = 80x\nratio = 0.25\ndebug = yes\ntimeout = 1m30s\nmax = 64MiB\nhosts = a, b, \"c,d\"\nlevel = Warn\nbig = 70000\n")
+}
+
+fn test_get_str_forms() -> bool {
+    let cfg = typed()
+    var ok = true
+    match silt::get_str(&cfg, "server.port") {
+        Ok(v) => { ok = ok && std::bytes_eq_str(&v, "8080") }
+        Err(e) => { ok = false }
+    }
+    match silt::get_str(&cfg, "server.none") {
+        Ok(v) => { ok = false }
+        Err(e) => {
+            let t = render_err(&e)
+            ok = ok && same(&t, "ERR server.none: required setting is missing")
+        }
+    }
+    match silt::get_str_opt(&cfg, "server.none") {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    let f = silt::get_str_or(&cfg, "server.none", "dflt")
+    let g = silt::get_str_or(&cfg, "server.port", "dflt")
+    return ok && same(&f, "dflt") && same(&g, "8080")
+}
+
+fn test_get_i64_ok_and_range() -> bool {
+    let cfg = typed()
+    let a = err_text(silt::get_i64(&cfg, "server.port", 1, 65535))
+    let r = err_text(silt::get_i64(&cfg, "server.big", 1, 65535))
+    return same(&a, "ok 8080") && same(&r, "app.ini:10: server.big: \"70000\" is out of range (expected 1 to 65535)")
+}
+
+fn test_get_i64_not_integer() -> bool {
+    let cfg = typed()
+    let t = err_text(silt::get_i64(&cfg, "server.bad", silt::i64_min(), silt::i64_max()))
+    return same(&t, "app.ini:3: server.bad: \"80x\" is not an integer")
+}
+
+fn test_get_i64_range_hints() -> bool {
+    let cfg = typed()
+    let lo = err_text(silt::get_i64(&cfg, "server.port", 9000, silt::i64_max()))
+    let hi = err_text(silt::get_i64(&cfg, "server.port", silt::i64_min(), 80))
+    return same(&lo, "app.ini:2: server.port: \"8080\" is out of range (expected at least 9000)") && same(&hi, "app.ini:2: server.port: \"8080\" is out of range (expected at most 80)")
+}
+
+fn test_get_i64_opt_and_or() -> bool {
+    let cfg = typed()
+    var ok = true
+    match silt::get_i64_opt(&cfg, "server.none", 0, 10) {
+        Ok(v) => {
+            match v {
+                Some(x) => { ok = false }
+                None => { }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    match silt::get_i64_opt(&cfg, "server.bad", 0, 10) {
+        Ok(v) => { ok = false }
+        Err(e) => { }
+    }
+    match silt::get_i64_opt(&cfg, "server.port", 0, 10000) {
+        Ok(v) => { ok = ok && opt_i64(v) == 8080 }
+        Err(e) => { ok = false }
+    }
+    return ok && silt::get_i64_or(&cfg, "server.bad", 7) == 7 && silt::get_i64_or(&cfg, "server.port", 7) == 8080 && silt::get_i64_or(&cfg, "x", -1) == -1
+}
+
+fn test_get_f64_forms() -> bool {
+    let cfg = typed()
+    var ok = true
+    match silt::get_f64(&cfg, "server.ratio") {
+        Ok(v) => { ok = v == 0.25 }
+        Err(e) => { ok = false }
+    }
+    match silt::get_f64(&cfg, "server.level") {
+        Ok(v) => { ok = false }
+        Err(e) => {
+            let t = render_err(&e)
+            ok = ok && same(&t, "ERR app.ini:9: server.level: \"Warn\" is not a number")
+        }
+    }
+    match silt::get_f64_opt(&cfg, "nothing") {
+        Ok(v) => {
+            match v {
+                Some(x) => { ok = false }
+                None => { }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    return ok && silt::get_f64_or(&cfg, "server.level", 1.5) == 1.5 && silt::get_f64_or(&cfg, "server.port", 1.5) == 8080.0
+}
+
+fn test_get_bool_forms() -> bool {
+    let cfg = typed()
+    var ok = true
+    match silt::get_bool(&cfg, "server.debug") {
+        Ok(v) => { ok = v }
+        Err(e) => { ok = false }
+    }
+    match silt::get_bool(&cfg, "server.port") {
+        Ok(v) => { ok = false }
+        Err(e) => {
+            let t = render_err(&e)
+            ok = ok && same(&t, "ERR app.ini:2: server.port: \"8080\" is not a boolean (true/false, yes/no, on/off, 1/0)")
+        }
+    }
+    match silt::get_bool_opt(&cfg, "server.debug") {
+        Ok(v) => {
+            match v {
+                Some(x) => { ok = ok && x }
+                None => { ok = false }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    return ok && silt::get_bool_or(&cfg, "server.port", false) == false && silt::get_bool_or(&cfg, "none", true)
+}
+
+fn test_get_bool_flag_is_true() -> bool {
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    let data = b("[s]\nverbose\n")
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            match silt::get_bool(&cfg, "s.verbose") {
+                Ok(v) => { return v }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_get_duration_forms() -> bool {
+    let cfg = typed()
+    let a = err_text(silt::get_duration_ms(&cfg, "server.timeout"))
+    let c = err_text(silt::get_duration_ms(&cfg, "server.port"))
+    var ok = true
+    match silt::get_duration_ms_opt(&cfg, "none") {
+        Ok(v) => { ok = opt_i64(v) == -999 }
+        Err(e) => { ok = false }
+    }
+    return ok && same(&a, "ok 90000") && same(&c, "app.ini:2: server.port: \"8080\" is not a duration (such as 250ms, 30s, 1h30m)") && silt::get_duration_ms_or(&cfg, "server.port", 5) == 5 && silt::get_duration_ms_or(&cfg, "server.timeout", 5) == 90000
+}
+
+fn test_get_size_forms() -> bool {
+    let cfg = typed()
+    let a = err_text(silt::get_size_bytes(&cfg, "server.max"))
+    let c = err_text(silt::get_size_bytes(&cfg, "server.level"))
+    var ok = true
+    match silt::get_size_bytes_opt(&cfg, "server.max") {
+        Ok(v) => { ok = opt_i64(v) == 67108864 }
+        Err(e) => { ok = false }
+    }
+    return ok && same(&a, "ok 67108864") && same(&c, "app.ini:9: server.level: \"Warn\" is not a size (such as 512, 64k, 10MiB)") && silt::get_size_bytes_or(&cfg, "server.level", 1) == 1
+}
+
+fn test_get_list_forms() -> bool {
+    let cfg = typed()
+    var ok = true
+    match silt::get_list(&cfg, "server.hosts") {
+        Ok(items) => { ok = len(items) == 3 && std::bytes_eq_str(&items[2], "c,d") }
+        Err(e) => { ok = false }
+    }
+    match silt::get_list_opt(&cfg, "none") {
+        Ok(v) => {
+            match v {
+                Some(x) => { ok = false }
+                None => { }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    let f = silt::get_list_or(&cfg, "none", "x, y")
+    return ok && len(f) == 2 && std::bytes_eq_str(&f[1], "y")
+}
+
+fn test_get_list_malformed() -> bool {
+    let cfg = cfg_of("l = \"a\" b\n")
+    match silt::get_list(&cfg, "l") {
+        Ok(v) => { return false }
+        Err(e) => {
+            let t = render_err(&e)
+            return same(&t, "ERR app.ini:1: l: \"\\\"a\\\" b\" is not a well-formed list")
+        }
+    }
+}
+
+fn test_get_enum_forms() -> bool {
+    let cfg = typed()
+    let words = "debug, info, warn"
+    var ok = true
+    match silt::get_enum(&cfg, "server.level", &words) {
+        Ok(k) => { ok = k == 2 }
+        Err(e) => { ok = false }
+    }
+    match silt::get_enum(&cfg, "server.debug", &words) {
+        Ok(k) => { ok = false }
+        Err(e) => {
+            let t = render_err(&e)
+            ok = ok && same(&t, "ERR app.ini:5: server.debug: \"yes\" is not an allowed value (expected one of: debug, info, warn)")
+        }
+    }
+    match silt::get_enum_opt(&cfg, "none", &words) {
+        Ok(v) => {
+            match v {
+                Some(x) => { ok = false }
+                None => { }
+            }
+        }
+        Err(e) => { ok = false }
+    }
+    return ok && silt::get_enum_or(&cfg, "server.debug", &words, 1) == 1 && silt::get_enum_or(&cfg, "server.level", &words, 1) == 2
+}
+
+fn test_error_value_is_quoted_and_cut() -> bool {
+    var cfg = silt::new_config()
+    var v: bytes = seq_new()
+    for i in 0..100 {
+        push(v, 'x')
+    }
+    push(v, 1)
+    let n = b("n")
+    silt::set_bytes(&mut cfg, &n, &v)
+    match silt::get_i64(&cfg, "n", 0, 1) {
+        Ok(x) => { return false }
+        Err(e) => {
+            var t: bytes = seq_new()
+            silt::render_error(&e, &mut t)
+            return std::bytes_starts_with_str(&t, "program: n: \"xxxxxxxx") && std::bytes_find_str(&t, "...\" is not an integer", 0) > 0 && len(t) < 120
+        }
+    }
+}
+
+fn test_error_control_bytes_escaped() -> bool {
+    var cfg = silt::new_config()
+    var v = b("a")
+    push(v, 0)
+    push(v, 255)
+    push(v, '\n')
+    let n = b("n")
+    silt::set_bytes(&mut cfg, &n, &v)
+    match silt::get_bool(&cfg, "n") {
+        Ok(x) => { return false }
+        Err(e) => {
+            var t: bytes = seq_new()
+            silt::render_error(&e, &mut t)
+            return same(&t, "program: n: \"a\\x00\\xff\\n\" is not a boolean (true/false, yes/no, on/off, 1/0)")
+        }
+    }
+}
+
+fn test_error_odd_name_quoted() -> bool {
+    var cfg = silt::new_config()
+    let n = b("a b")
+    let v = b("x")
+    silt::set_bytes(&mut cfg, &n, &v)
+    match silt::get_i64(&cfg, "a b", 0, 1) {
+        Ok(x) => { return false }
+        Err(e) => {
+            var t: bytes = seq_new()
+            silt::render_error(&e, &mut t)
+            return same(&t, "program: \"a b\": \"x\" is not an integer")
+        }
+    }
+}
+
+fn test_read_file_missing() -> bool {
+    match silt::read_file("/nonexistent/silt/test.ini") {
+        Ok(d) => { return false }
+        Err(e) => {
+            let t = render_err(&e)
+            return same(&t, "ERR /nonexistent/silt/test.ini: cannot read the file") && e.line == 2
+        }
+    }
+}
+
+fn test_is_warning() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a", "x")
+    match silt::get_i64(&cfg, "a", 0, 1) {
+        Ok(v) => { return false }
+        Err(e) => { return !silt::is_warning(&e) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INI: reading, default dialect
+// ---------------------------------------------------------------------------
+
+fn test_ini_basic() -> bool {
+    let r = ini("[server]\nhost = localhost\nport=8080\n")
+    return same(&r, "server.host=localhost|server.port=8080")
+}
+
+fn test_ini_colon_separator() -> bool {
+    let r = ini("[s]\na: 1\nb : two words\n")
+    return same(&r, "s.a=1|s.b=two words")
+}
+
+fn test_ini_first_separator_splits() -> bool {
+    let r = ini("[s]\nurl = http://x/?a=b\nc: d=e\n")
+    return same(&r, "s.url=http://x/?a=b|s.c=d=e")
+}
+
+fn test_ini_colon_off() -> bool {
+    var o = silt::ini_options()
+    o.colon = false
+    let r = ini_with("[s]\nk:v = 1\n", &o)
+    return same(&r, "s.k:v=1")
+}
+
+fn test_ini_comment_lines() -> bool {
+    let r = ini("; one\n# two\n[s]\n  ; indented\na = 1\n")
+    return same(&r, "s.a=1")
+}
+
+fn test_ini_comment_chars_configurable() -> bool {
+    var o = silt::ini_options()
+    o.hash_comments = false
+    let r = ini_with("[s]\n#a = 1\n;b = 2\n", &o)
+    return same(&r, "s.#a=1")
+}
+
+fn test_ini_no_inline_comments_by_default() -> bool {
+    let r = ini("[s]\na = b ; not a comment\nc = d # nor this\n")
+    return same(&r, "s.a=b ; not a comment|s.c=d # nor this")
+}
+
+fn test_ini_inline_comments_need_space() -> bool {
+    var o = silt::ini_options()
+    o.inline_comments = true
+    let r = ini_with("[s]\na = b ; note\nc = d;e\nf = g\t# x\n", &o)
+    return same(&r, "s.a=b|s.c=d;e|s.f=g")
+}
+
+fn test_ini_inline_comments_anywhere() -> bool {
+    var o = silt::ini_options()
+    o.inline_comments = true
+    o.inline_needs_space = false
+    let r = ini_with("[s]\na = b;c\nd = #all\n", &o)
+    return same(&r, "s.a=b|s.d=")
+}
+
+fn test_ini_inline_comment_after_quoted_value() -> bool {
+    var o = silt::ini_options()
+    o.inline_comments = true
+    let r = ini_with("[s]\na = \"x ; y\" ; note\n", &o)
+    return same(&r, "s.a=x ; y")
+}
+
+fn test_ini_inline_comment_on_header() -> bool {
+    let r = ini("[s] ; the section\na = 1\n")
+    return same(&r, "s.a=1")
+}
+
+fn test_ini_blank_value() -> bool {
+    let r = ini("[s]\na =\nb = \n")
+    return same(&r, "s.a=|s.b=")
+}
+
+fn test_ini_whitespace_trimmed() -> bool {
+    let r = ini("[ s ]\n\t  key   =   value with  spaces   \t\n")
+    return same(&r, "s.key=value with  spaces")
+}
+
+fn test_ini_global_keys() -> bool {
+    let r = ini("name = demo\n[s]\na = 1\n")
+    return same(&r, "name=demo|s.a=1")
+}
+
+fn test_ini_global_keys_off() -> bool {
+    var o = silt::ini_options()
+    o.global_keys = false
+    let r = ini_with("\nname = demo\n[s]\n", &o)
+    return same(&r, "ERR t.ini:2: key before the first section")
+}
+
+fn test_ini_quoted_value_decoded() -> bool {
+    let r = ini("[s]\na = \"  padded  \"\nb = \"tab\\there\\nnl \\\"q\\\" \\\\\"\nc = \"\"\n")
+    return same(&r, "s.a=  padded  |s.b=tab\\there\\nnl \"q\" \\|s.c=")
+}
+
+fn test_ini_partly_quoted_value_kept() -> bool {
+    let r = ini("[s]\na = \"x\" y\nb = say \"hi\"\nc = \"\n")
+    return same(&r, "s.a=\"x\" y|s.b=say \"hi\"|s.c=\"")
+}
+
+fn test_ini_quoted_bad_escape() -> bool {
+    let r = ini("[s]\n\na = \"x\\qy\"\n")
+    return same(&r, "ERR t.ini:3: unknown escape sequence")
+}
+
+fn test_ini_quotes_off() -> bool {
+    var o = silt::ini_options()
+    o.quotes = Quotes::Off
+    let r = ini_with("[s]\na = \"x\\n\"\n", &o)
+    return same(&r, "s.a=\"x\\n\"")
+}
+
+fn test_ini_single_quotes() -> bool {
+    var o = silt::ini_options()
+    o.single_quotes = true
+    let r = ini_with("[s]\na = ' x\\n '\nb = 'it's'\n", &o)
+    let off = ini("[s]\na = ' x '\n")
+    return same(&r, "s.a= x\\n |s.b='it's'") && same(&off, "s.a=' x '")
+}
+
+fn test_ini_continuation_backslash() -> bool {
+    var o = silt::ini_options()
+    o.continuation = true
+    let r = ini_with("[s]\na = one \\\n    two \\\n  three\nb = 2\n", &o)
+    return same(&r, "s.a=one two three|s.b=2")
+}
+
+fn test_ini_continuation_at_end_of_file() -> bool {
+    var o = silt::ini_options()
+    o.continuation = true
+    let r = ini_with("[s]\na = x\\", &o)
+    return same(&r, "s.a=x")
+}
+
+fn test_ini_continuation_off_keeps_backslash() -> bool {
+    let r = ini("[s]\na = x\\\nb = 2\n")
+    return same(&r, "s.a=x\\|s.b=2")
+}
+
+fn test_ini_multiline_values() -> bool {
+    var o = silt::ini_options()
+    o.multiline = true
+    let r = ini_with("[s]\na = one\n  two\n\tthree\nb = 2\n", &o)
+    return same(&r, "s.a=one\\ntwo\\nthree|s.b=2")
+}
+
+fn test_ini_multiline_blank_line_ends_value() -> bool {
+    var o = silt::ini_options()
+    o.multiline = true
+    let r = ini_with("[s]\na = one\n\n  two = 2\n", &o)
+    return same(&r, "s.a=one|s.two=2")
+}
+
+fn test_ini_multiline_blank_lines_kept() -> bool {
+    var o = silt::ini_options()
+    o.multiline = true
+    o.multiline_blank_lines = true
+    let r = ini_with("[s]\na = one\n\n  two\n\n\nb = 2\n", &o)
+    return same(&r, "s.a=one\\n\\ntwo|s.b=2")
+}
+
+fn test_ini_multiline_comment_inside() -> bool {
+    var o = silt::ini_options()
+    o.multiline = true
+    let r = ini_with("[s]\na = one\n  # note\n  two\n", &o)
+    return same(&r, "s.a=one\\ntwo")
+}
+
+fn test_ini_multiline_empty_first_line() -> bool {
+    let r = py("[s]\na =\n  x\n  y\n")
+    return same(&r, "s.a=\\nx\\ny")
+}
+
+fn test_ini_valueless_keys() -> bool {
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    let r = ini_with("[mysqld]\nskip-external-locking\nport = 3306\n", &o)
+    return same(&r, "mysqld.skip-external-locking!|mysqld.port=3306")
+}
+
+fn test_ini_valueless_keys_off() -> bool {
+    let r = ini("[s]\n\njunk line\n")
+    return same(&r, "ERR t.ini:3: expected key = value")
+}
+
+fn test_ini_empty_key() -> bool {
+    let r = ini("[s]\n = 1\n")
+    return same(&r, "ERR t.ini:2: missing key before the separator")
+}
+
+fn test_ini_duplicates_last_wins() -> bool {
+    let r = ini("[s]\na = 1\nb = 2\na = 3\n")
+    return same(&r, "s.a=3|s.b=2")
+}
+
+fn test_ini_duplicates_first_wins() -> bool {
+    var o = silt::ini_options()
+    o.duplicates = Duplicates::FirstWins
+    let r = ini_with("[s]\na = 1\na = 3\n", &o)
+    return same(&r, "s.a=1")
+}
+
+fn test_ini_duplicates_error() -> bool {
+    var o = silt::ini_options()
+    o.duplicates = Duplicates::Error
+    let r = ini_with("[s]\na = 1\n[t]\na = 2\n[s]\na = 3\n", &o)
+    return same(&r, "ERR t.ini:6: s.a: duplicate key")
+}
+
+fn test_ini_duplicates_collect() -> bool {
+    var o = silt::ini_options()
+    o.duplicates = Duplicates::Collect
+    let r = ini_with("[s]\nx = a\nx = b,c\nx = d\ny = 1\n", &o)
+    return same(&r, "s.x=a,\"b,c\",d|s.y=1")
+}
+
+fn test_ini_duplicates_collect_reads_as_list() -> bool {
+    var o = silt::ini_options()
+    o.duplicates = Duplicates::Collect
+    let data = b("[s]\nx = a\nx = b,c\n")
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            match silt::get_list(&cfg, "s.x") {
+                Ok(items) => { return len(items) == 2 && std::bytes_eq_str(&items[1], "b,c") }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_duplicate_sections_merge() -> bool {
+    let r = ini("[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\nx = 4\n")
+    return same(&r, "a.x=4|b.y=2|a.z=3")
+}
+
+fn test_ini_lower_keys_and_sections() -> bool {
+    var o = silt::ini_options()
+    o.lower_keys = true
+    o.lower_sections = true
+    let r = ini_with("[Server]\nHost = X\n", &o)
+    return same(&r, "server.host=X")
+}
+
+fn test_ini_names_keep_case_by_default() -> bool {
+    let r = ini("[Server]\nHost = X\n")
+    return same(&r, "Server.Host=X")
+}
+
+fn test_ini_subsections() -> bool {
+    var o = silt::ini_options()
+    o.subsections = true
+    let r = ini_with("[remote \"origin\"]\nurl = x\n[branch \"a b\\\"c\"]\nm = 1\n", &o)
+    return same(&r, "remote.origin.url=x|branch.a b\"c.m=1")
+}
+
+fn test_ini_subsections_off_keeps_text() -> bool {
+    let r = ini("[remote \"origin\"]\nurl = x\n")
+    return same(&r, "remote \"origin\".url=x")
+}
+
+fn test_ini_bad_sections() -> bool {
+    let a = ini("[s\n")
+    let c = ini("x = 1\n[]\n")
+    let d = ini("[a] junk\n")
+    let e = ini("[   ]\n")
+    return same(&a, "ERR t.ini:1: malformed section header") && same(&c, "ERR t.ini:2: malformed section header") && same(&d, "ERR t.ini:1: malformed section header") && same(&e, "ERR t.ini:1: malformed section header")
+}
+
+fn test_ini_bad_subsection() -> bool {
+    var o = silt::ini_options()
+    o.subsections = true
+    let a = ini_with("[a \"b]\n", &o)
+    let c = ini_with("[a \"b\" x]\n", &o)
+    return same(&a, "ERR t.ini:1: malformed section header") && same(&c, "ERR t.ini:1: malformed section header")
+}
+
+fn test_ini_bom_and_crlf() -> bool {
+    var data: bytes = seq_new()
+    push(data, 239)
+    push(data, 187)
+    push(data, 191)
+    std::append_str(&mut data, "[s]\r\na = 1\r\nb = 2\r\n")
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            return same(&r, "s.a=1|s.b=2")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_no_final_newline() -> bool {
+    let r = ini("[s]\na = 1")
+    return same(&r, "s.a=1")
+}
+
+fn test_ini_empty_input() -> bool {
+    let r = ini("")
+    let c = ini("\n\n; only comments\n")
+    return same(&r, "") && same(&c, "")
+}
+
+fn test_ini_nul_and_invalid_utf8_pass_through() -> bool {
+    var data = b("[s]\na = x")
+    push(data, 0)
+    push(data, 200)
+    std::append_str(&mut data, "y\n")
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            var v: bytes = seq_new()
+            let ok = silt::get(&cfg, "s.a", &mut v)
+            return ok && len(v) == 4 && v[1] == 0 && v[2] == 200
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_huge_line() -> bool {
+    var data = b("[s]\nk = ")
+    for i in 0..200000 {
+        push(data, 'v')
+    }
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            var v: bytes = seq_new()
+            let ok = silt::get(&cfg, "s.k", &mut v)
+            return ok && len(v) == 200000
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_many_lines_linear() -> bool {
+    var data: bytes = seq_new()
+    for i in 0..20000 {
+        std::append_str(&mut data, "[s")
+        std::append_i64_decimal(&mut data, (i % 50) as i64)
+        std::append_str(&mut data, "]\nk")
+        std::append_i64_decimal(&mut data, i as i64)
+        std::append_str(&mut data, " = v\n")
+    }
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { return silt::count(&cfg) == 20000 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_error_line_numbers() -> bool {
+    let r = ini("[a]\nx = 1\n\n; c\n[b]\ny = 2\noops\n")
+    return same(&r, "ERR t.ini:7: expected key = value")
+}
+
+fn test_ini_error_fields() -> bool {
+    let data = b("[s]\nbad\n")
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "cfg.ini", &o) {
+        Ok(c) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingSeparator => { return e.line == 2 && std::bytes_eq_str(&e.source, "cfg.ini") }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_ini_origins_per_line() -> bool {
+    let data = b("[a]\nx = 1\n\n[b]\ny = 2\n")
+    let o = silt::ini_options()
+    match silt::ini_load(&data, "conf/app.ini", &o) {
+        Ok(cfg) => {
+            let ox = origin(&cfg, "a.x")
+            let oy = origin(&cfg, "b.y")
+            return same(&ox, "conf/app.ini:2") && same(&oy, "conf/app.ini:5")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_multiline_origin_is_key_line() -> bool {
+    let data = b("[s]\na = 1\n  2\nb = 3\n")
+    let o = silt::ini_options_python()
+    match silt::ini_load(&data, "p.ini", &o) {
+        Ok(cfg) => {
+            let oa = origin(&cfg, "s.a")
+            let ob = origin(&cfg, "s.b")
+            return same(&oa, "p.ini:2") && same(&ob, "p.ini:4")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_ini_too_large_limit() -> bool {
+    return silt::max_input_len() == 268435456
+}
+
+// ---------------------------------------------------------------------------
+// INI: the Python and git dialects
+// ---------------------------------------------------------------------------
+
+fn test_python_dialect_basics() -> bool {
+    let r = py("[DEFAULTS]\nKey = \"quoted\" value\nother: x ; y\n")
+    return same(&r, "DEFAULTS.key=\"quoted\" value|DEFAULTS.other=x ; y")
+}
+
+fn test_python_dialect_needs_section() -> bool {
+    let r = py("a = 1\n")
+    return same(&r, "ERR t.ini:1: key before the first section")
+}
+
+fn test_python_dialect_indented_section_is_continuation() -> bool {
+    let r = py("[s]\nk = 1\n    [x]\n")
+    return same(&r, "s.k=1\\n[x]")
+}
+
+fn test_python_dialect_indented_key_after_section() -> bool {
+    let r = py("[s]\n  a = 1\n  b = 2\n")
+    return same(&r, "s.a=1|s.b=2")
+}
+
+fn test_git_dialect_basics() -> bool {
+    let r = git("[core]\n\tbare = false\n\tignoreCase = true\n[remote \"origin\"]\n\turl = https://x/y.git\n")
+    return same(&r, "core.bare=false|core.ignorecase=true|remote.origin.url=https://x/y.git")
+}
+
+fn test_git_quotes_anywhere() -> bool {
+    let r = git("[s]\na = one\" two \"three\nb = \"  x  \"\n")
+    return same(&r, "s.a=one two three|s.b=  x  ")
+}
+
+fn test_git_escapes() -> bool {
+    let r = git("[s]\na = x\\ty\\nz\\\\\\\"\nb = \\b\n")
+    return same(&r, "s.a=x\\ty\\nz\\\"|s.b=\x08")
+}
+
+fn test_git_bad_escape() -> bool {
+    let r = git("[s]\na = x\\q\n")
+    return same(&r, "ERR t.ini:2: unknown escape sequence")
+}
+
+fn test_git_comments_outside_quotes() -> bool {
+    let r = git("[s]\na = x # c\nb = \"x # y\" ; z\nc = p;q\n")
+    return same(&r, "s.a=x|s.b=x # y|s.c=p")
+}
+
+fn test_git_inner_whitespace_kept_trailing_dropped() -> bool {
+    let r = git("[s]\na =   x   y   \n")
+    return same(&r, "s.a=x   y")
+}
+
+fn test_git_continuation() -> bool {
+    let r = git("[s]\na = one \\\n  two\nb = 2\n")
+    return same(&r, "s.a=one   two|s.b=2")
+}
+
+fn test_git_unterminated_quote() -> bool {
+    let r = git("[s]\n\na = \"open\n")
+    return same(&r, "ERR t.ini:3: unterminated quoted value")
+}
+
+fn test_git_valueless_and_empty() -> bool {
+    let r = git("[s]\nflag\nempty =\n")
+    return same(&r, "s.flag!|s.empty=")
+}
+
+fn test_git_case_rules() -> bool {
+    let r = git("[Sec \"SubSec\"]\nKey = V\n[Old.Style]\nK = 1\n")
+    return same(&r, "sec.SubSec.key=V|old.style.k=1")
+}
+
+fn test_git_no_colon() -> bool {
+    let r = git("[s]\na: 1\n")
+    return same(&r, "s.a: 1!")
+}
+
+fn test_git_empty_subsection() -> bool {
+    let r = git("[s \"\"]\na = 1\n")
+    return same(&r, "s..a=1")
+}
+
+// ---------------------------------------------------------------------------
+// INI: the format-preserving IniFile
+// ---------------------------------------------------------------------------
+
+fn round_trip_with(text: &str, o: &IniOptions) -> bool {
+    let d = doc_with(text, o)
+    let w = written(&d)
+    return same(&w, text)
+}
+
+fn test_inifile_round_trip_exact() -> bool {
+    let o = silt::ini_options()
+    return round_trip_with("; header comment\n\n[server]  ; trailing\n  host   =  example.org   \nport:8080\n\n\n# end\n", &o)
+}
+
+fn test_inifile_round_trip_no_final_newline() -> bool {
+    let o = silt::ini_options()
+    return round_trip_with("[s]\na = 1", &o)
+}
+
+fn test_inifile_round_trip_crlf_and_bom() -> bool {
+    var data: bytes = seq_new()
+    push(data, 239)
+    push(data, 187)
+    push(data, 191)
+    std::append_str(&mut data, "[s]\r\na = 1\r\n\r\n; c\r\n")
+    let o = silt::ini_options()
+    match silt::ini_parse(&data, "f", &o) {
+        Ok(d) => {
+            let w = written(&d)
+            return std::bytes_eq(&w, &data) && d.bom && d.crlf
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_inifile_round_trip_python_multiline() -> bool {
+    let o = silt::ini_options_python()
+    return round_trip_with("[s]\nkey = first\n    second\n\n    third\n; c\nother=1\n", &o)
+}
+
+fn test_inifile_round_trip_git() -> bool {
+    let o = silt::ini_options_git()
+    return round_trip_with("[core]\n\tbare = false # c\n[remote \"origin\"]\n\turl = \"x\" \\\n  y\n\tflag\n", &o)
+}
+
+fn test_inifile_line_kinds() -> bool {
+    let d = doc("; c\n\n[s]\na = 1\n")
+    var codes: bytes = seq_new()
+    for i in 0..len(d.lines) {
+        let l = &d.lines[i]
+        match l.kind {
+            Blank => { push(codes, 'B') }
+            Comment => { push(codes, 'C') }
+            Section => { push(codes, 'S') }
+            Key => { push(codes, 'K') }
+            Continuation => { push(codes, '+') }
+        }
+    }
+    return same(&codes, "CBSK")
+}
+
+fn test_inifile_get_and_has() -> bool {
+    let d = doc("[s]\na = 1\n")
+    var v: bytes = seq_new()
+    let ok = silt::ini_get(&d, "s", "a", &mut v)
+    var w: bytes = seq_new()
+    let no = silt::ini_get(&d, "s", "b", &mut w)
+    return ok && same(&v, "1") && !no && silt::ini_has(&d, "s", "a") && !silt::ini_has(&d, "t", "a")
+}
+
+fn test_inifile_get_normalizes_case() -> bool {
+    let o = silt::ini_options_git()
+    let d = doc_with("[Core]\n\tIgnoreCase = true\n", &o)
+    var v: bytes = seq_new()
+    let ok = silt::ini_get(&d, "CORE", "ignorecase", &mut v)
+    return ok && same(&v, "true")
+}
+
+fn test_inifile_get_duplicates() -> bool {
+    let d = doc("[s]\na = 1\na = 2\n")
+    var v: bytes = seq_new()
+    let ok = silt::ini_get(&d, "s", "a", &mut v)
+    var o = silt::ini_options()
+    o.duplicates = Duplicates::FirstWins
+    let f = doc_with("[s]\na = 1\na = 2\n", &o)
+    var w: bytes = seq_new()
+    let ok2 = silt::ini_get(&f, "s", "a", &mut w)
+    return ok && same(&v, "2") && ok2 && same(&w, "1")
+}
+
+fn test_inifile_set_existing_keeps_layout() -> bool {
+    var d = doc("; top\n[server]\n  host   =  old.example   \nport:8080\n")
+    let ok = silt::ini_set(&mut d, "server", "host", "new.example")
+    let w = written(&d)
+    return ok && same(&w, "; top\n[server]\n  host   =  new.example   \nport:8080\n")
+}
+
+fn test_inifile_set_keeps_inline_comment() -> bool {
+    var o = silt::ini_options()
+    o.inline_comments = true
+    var d = doc_with("[s]\na = 1 ; the answer\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", "42")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = 42 ; the answer\n")
+}
+
+fn test_inifile_set_quotes_when_needed() -> bool {
+    var d = doc("[s]\na = x\n")
+    let ok = silt::ini_set(&mut d, "s", "a", "  padded\tand \"quoted\"\n")
+    let w = written(&d)
+    var v: bytes = seq_new()
+    let got = silt::ini_get(&d, "s", "a", &mut v)
+    return ok && same(&w, "[s]\na = \"  padded\\tand \\\"quoted\\\"\\n\"\n") && got && same(&v, "  padded\tand \"quoted\"\n")
+}
+
+fn test_inifile_set_value_starting_with_quote() -> bool {
+    var d = doc("[s]\na = x\n")
+    let ok = silt::ini_set(&mut d, "s", "a", "\"x\" y")
+    let w = written(&d)
+    let r = ini("[s]\na = \"\\\"x\\\" y\"\n")
+    return ok && same(&w, "[s]\na = \"\\\"x\\\" y\"\n") && same(&r, "s.a=\"x\" y")
+}
+
+fn test_inifile_set_empty_value() -> bool {
+    var d = doc("[s]\na = x\n")
+    let ok = silt::ini_set(&mut d, "s", "a", "")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = \n")
+}
+
+fn test_inifile_set_replaces_multiline_value() -> bool {
+    let o = silt::ini_options_python()
+    var d = doc_with("[s]\na = one\n  two\n; keep\nb = 2\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", "single")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = single\n; keep\nb = 2\n")
+}
+
+fn test_inifile_set_multiline_value_python() -> bool {
+    let o = silt::ini_options_python()
+    var d = doc_with("[s]\na = 1\nb = 2\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", "x\ny\nz")
+    let w = written(&d)
+    var back: bytes = seq_new()
+    let data = std::clone_bytes(&w)
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { back = render(&cfg) }
+        Err(e) => { }
+    }
+    return ok && same(&w, "[s]\na = x\n    y\n    z\nb = 2\n") && same(&back, "s.a=x\\ny\\nz|s.b=2")
+}
+
+fn test_inifile_set_refuses_unwritable_value() -> bool {
+    var o = silt::ini_options()
+    o.quotes = Quotes::Off
+    var d = doc_with("[s]\na = 1\n", &o)
+    let before = written(&d)
+    let r1 = silt::ini_set(&mut d, "s", "a", "two\nlines")
+    let r2 = silt::ini_set(&mut d, "s", "a", " lead")
+    let after = written(&d)
+    return !r1 && !r2 && std::bytes_eq(&before, &after)
+}
+
+fn test_inifile_set_python_refuses_comment_like_line() -> bool {
+    let o = silt::ini_options_python()
+    var d = doc_with("[s]\na = 1\n", &o)
+    let r1 = silt::ini_set(&mut d, "s", "a", "x\n# y")
+    let r2 = silt::ini_set(&mut d, "s", "a", "x\n\ny")
+    let r3 = silt::ini_set(&mut d, "s", "a", "x\ny ")
+    return !r1 && !r2 && !r3
+}
+
+fn test_inifile_set_refuses_bad_key_and_section() -> bool {
+    var d = doc("[s]\na = 1\n")
+    let r1 = silt::ini_set(&mut d, "s", "k=v", "1")
+    let r2 = silt::ini_set(&mut d, "s", "", "1")
+    let r3 = silt::ini_set(&mut d, "s", "a\nb", "1")
+    let r4 = silt::ini_set(&mut d, "x]y", "k", "1")
+    let r5 = silt::ini_set(&mut d, "s", " k", "1")
+    let r6 = silt::ini_set(&mut d, "s", "[k", "1")
+    let r7 = silt::ini_set(&mut d, "s", ";k", "1")
+    let w = written(&d)
+    return !r1 && !r2 && !r3 && !r4 && !r5 && !r6 && !r7 && same(&w, "[s]\na = 1\n")
+}
+
+fn test_inifile_set_new_key_after_last_key() -> bool {
+    var d = doc("[a]\nx = 1\ny = 2\n\n; about b\n[b]\nz = 3\n")
+    let ok = silt::ini_set(&mut d, "a", "new", "v")
+    let w = written(&d)
+    return ok && same(&w, "[a]\nx = 1\ny = 2\nnew = v\n\n; about b\n[b]\nz = 3\n")
+}
+
+fn test_inifile_set_new_key_copies_style() -> bool {
+    var d = doc("[a]\n    x: 1\n")
+    let ok = silt::ini_set(&mut d, "a", "y", "2")
+    let w = written(&d)
+    return ok && same(&w, "[a]\n    x: 1\n    y: 2\n")
+}
+
+fn test_inifile_set_new_key_in_empty_section() -> bool {
+    var d = doc("[a]\n\n[b]\nz = 3\n")
+    let ok = silt::ini_set(&mut d, "a", "k", "v")
+    let w = written(&d)
+    return ok && same(&w, "[a]\nk = v\n\n[b]\nz = 3\n")
+}
+
+fn test_inifile_set_new_section_at_end() -> bool {
+    var d = doc("[a]\nx = 1\n")
+    let ok = silt::ini_set(&mut d, "b", "k", "v")
+    let w = written(&d)
+    return ok && same(&w, "[a]\nx = 1\n\n[b]\nk = v\n")
+}
+
+fn test_inifile_set_new_section_no_final_newline() -> bool {
+    var d = doc("[a]\nx = 1")
+    let ok = silt::ini_set(&mut d, "b", "k", "v")
+    let w = written(&d)
+    return ok && same(&w, "[a]\nx = 1\n\n[b]\nk = v\n")
+}
+
+fn test_inifile_set_new_key_no_final_newline() -> bool {
+    var d = doc("[a]\nx = 1")
+    let ok = silt::ini_set(&mut d, "a", "y", "2")
+    let w = written(&d)
+    return ok && same(&w, "[a]\nx = 1\ny = 2\n")
+}
+
+fn test_inifile_set_new_section_keeps_crlf() -> bool {
+    var d = doc("[a]\r\nx = 1\r\n")
+    let ok = silt::ini_set(&mut d, "b", "k", "v")
+    let ok2 = silt::ini_set(&mut d, "a", "y", "2")
+    let w = written(&d)
+    return ok && ok2 && same(&w, "[a]\r\nx = 1\r\ny = 2\r\n\r\n[b]\r\nk = v\r\n")
+}
+
+fn test_inifile_set_global_key_before_first_header() -> bool {
+    var d = doc("; intro\nname = x\n\n[a]\nk = 1\n")
+    let ok = silt::ini_set(&mut d, "", "version", "2")
+    let w = written(&d)
+    return ok && same(&w, "; intro\nname = x\nversion = 2\n\n[a]\nk = 1\n")
+}
+
+fn test_inifile_set_global_key_into_headed_file() -> bool {
+    var d = doc("[a]\nk = 1\n")
+    let ok = silt::ini_set(&mut d, "", "top", "2")
+    let w = written(&d)
+    return ok && same(&w, "top = 2\n[a]\nk = 1\n")
+}
+
+fn test_inifile_set_global_key_into_comment_only_file() -> bool {
+    var d = doc("; just a comment")
+    let ok = silt::ini_set(&mut d, "", "k", "v")
+    let w = written(&d)
+    return ok && same(&w, "; just a comment\nk = v\n")
+}
+
+fn test_inifile_set_on_flag_adds_value() -> bool {
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    var d = doc_with("[s]\nverbose\nx = 1\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "verbose", "2")
+    let w = written(&d)
+    return ok && same(&w, "[s]\nverbose = 2\nx = 1\n")
+}
+
+fn test_inifile_set_changes_last_duplicate() -> bool {
+    var d = doc("[s]\na = 1\na = 2\n")
+    let ok = silt::ini_set(&mut d, "s", "a", "3")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = 1\na = 3\n")
+}
+
+fn test_inifile_set_first_wins_changes_first() -> bool {
+    var o = silt::ini_options()
+    o.duplicates = Duplicates::FirstWins
+    var d = doc_with("[s]\na = 1\na = 2\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", "3")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = 3\na = 2\n")
+}
+
+fn test_inifile_set_in_repeated_section_uses_last_header() -> bool {
+    var d = doc("[s]\na = 1\n[t]\nb = 2\n[s]\nc = 3\n")
+    let ok = silt::ini_set(&mut d, "s", "d", "4")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = 1\n[t]\nb = 2\n[s]\nc = 3\nd = 4\n")
+}
+
+fn test_inifile_set_git_subsection_header() -> bool {
+    let o = silt::ini_options_git()
+    var d = doc_with("[core]\n\tbare = false\n", &o)
+    let ok = silt::ini_set(&mut d, "remote.Origin", "url", "https://e.org/r.git")
+    let ok2 = silt::ini_set(&mut d, "branch.a\"b", "merge", "x")
+    let w = written(&d)
+    return ok && ok2 && same(&w, "[core]\n\tbare = false\n\n[remote \"Origin\"]\nurl = https://e.org/r.git\n\n[branch \"a\\\"b\"]\nmerge = x\n")
+}
+
+fn test_inifile_set_git_quotes_values() -> bool {
+    let o = silt::ini_options_git()
+    var d = doc_with("[s]\n\ta = 1 # note\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", " x;y\n")
+    let w = written(&d)
+    var v: bytes = seq_new()
+    let data = std::clone_bytes(&w)
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { let g = silt::get(&cfg, "s.a", &mut v) }
+        Err(e) => { }
+    }
+    return ok && same(&w, "[s]\n\ta = \" x;y\\n\" # note\n") && same(&v, " x;y\n")
+}
+
+fn test_inifile_set_git_key_case() -> bool {
+    let o = silt::ini_options_git()
+    var d = doc_with("[s]\n\tFooBar = 1\n", &o)
+    let ok = silt::ini_set(&mut d, "S", "foobar", "2")
+    let w = written(&d)
+    return ok && same(&w, "[s]\n\tFooBar = 2\n")
+}
+
+fn test_inifile_set_git_after_open_continuation() -> bool {
+    let o = silt::ini_options_git()
+    var d = doc_with("[s]\na = x\\\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "b", "y")
+    let w = written(&d)
+    let data = std::clone_bytes(&w)
+    var r: bytes = seq_new()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { r = render(&cfg) }
+        Err(e) => { }
+    }
+    return ok && same(&r, "s.a=x|s.b=y")
+}
+
+fn test_inifile_set_python_before_indented_header() -> bool {
+    let o = silt::ini_options_python()
+    var d = doc_with("[a]\n\n  [b]\nk = 1\n", &o)
+    let ok = silt::ini_set(&mut d, "a", "x", "1")
+    let w = written(&d)
+    let data = std::clone_bytes(&w)
+    var r: bytes = seq_new()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { r = render(&cfg) }
+        Err(e) => { }
+    }
+    return ok && same(&r, "a.x=1|b.k=1")
+}
+
+fn test_inifile_set_continuation_dialect_escapes_backslash() -> bool {
+    var o = silt::ini_options()
+    o.continuation = true
+    var d = doc_with("[s]\na = 1\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", "C:\\dir\\")
+    let ok2 = silt::ini_set(&mut d, "s", "b", "2")
+    let w = written(&d)
+    let data = std::clone_bytes(&w)
+    var r: bytes = seq_new()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { r = render(&cfg) }
+        Err(e) => { }
+    }
+    return ok && ok2 && same(&r, "s.a=C:\\dir\\|s.b=2")
+}
+
+fn test_inifile_set_value_with_comment_char() -> bool {
+    var o = silt::ini_options()
+    o.inline_comments = true
+    var d = doc_with("[s]\na = 1\n", &o)
+    let ok = silt::ini_set(&mut d, "s", "a", "x ; y")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = \"x ; y\"\n")
+}
+
+fn test_inifile_config_after_set() -> bool {
+    var d = doc("[s]\na = 1\n")
+    let ok = silt::ini_set(&mut d, "s", "b", "2")
+    let cfg = silt::ini_config(&d)
+    let r = render(&cfg)
+    let ob = origin(&cfg, "s.b")
+    let oa = origin(&cfg, "s.a")
+    return ok && same(&r, "s.a=1|s.b=2") && same(&ob, "t.ini") && same(&oa, "t.ini:2")
+}
+
+fn test_inifile_set_bytes() -> bool {
+    var d = doc("[s]\n")
+    let s = b("s")
+    let k = b("k")
+    var v = b("a")
+    push(v, 1)
+    let ok = silt::ini_set_bytes(&mut d, &s, &k, &v)
+    var got: bytes = seq_new()
+    let has = silt::ini_get(&d, "s", "k", &mut got)
+    return ok && has && std::bytes_eq(&got, &v)
+}
+
+fn test_inifile_new_builds_file() -> bool {
+    let o = silt::ini_options()
+    var d = silt::ini_new(&o)
+    let a = silt::ini_set(&mut d, "", "name", "demo")
+    let c = silt::ini_set(&mut d, "server", "port", "8080")
+    let e = silt::ini_set(&mut d, "server", "host", "localhost")
+    let f = silt::ini_set(&mut d, "log", "level", "info")
+    let w = written(&d)
+    return a && c && e && f && same(&w, "name = demo\n\n[server]\nport = 8080\nhost = localhost\n\n[log]\nlevel = info\n")
+}
+
+fn test_inifile_remove_key() -> bool {
+    var d = doc("[s]\n; about a\na = 1\nb = 2\n")
+    let ok = silt::ini_remove(&mut d, "s", "a")
+    let again = silt::ini_remove(&mut d, "s", "a")
+    let w = written(&d)
+    return ok && !again && same(&w, "[s]\n; about a\nb = 2\n")
+}
+
+fn test_inifile_remove_key_with_continuations_and_duplicates() -> bool {
+    let o = silt::ini_options_python()
+    var d = doc_with("[s]\na = 1\n  2\nb = x\na = 3\n", &o)
+    let ok = silt::ini_remove(&mut d, "s", "a")
+    let w = written(&d)
+    return ok && same(&w, "[s]\nb = x\n")
+}
+
+fn test_inifile_remove_section() -> bool {
+    var d = doc("[a]\nx = 1\n\n; about b\n[b]\ny = 2\n\n[c]\nz = 3\n")
+    let ok = silt::ini_remove_section(&mut d, "a")
+    let none = silt::ini_remove_section(&mut d, "zzz")
+    let w = written(&d)
+    return ok && !none && same(&w, "; about b\n[b]\ny = 2\n\n[c]\nz = 3\n")
+}
+
+fn test_inifile_remove_repeated_and_last_section() -> bool {
+    var d = doc("[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n")
+    let ok = silt::ini_remove_section(&mut d, "a")
+    let w = written(&d)
+    return ok && same(&w, "[b]\ny = 2\n")
+}
+
+fn test_inifile_remove_global_keys() -> bool {
+    var d = doc("; c\nx = 1\ny = 2\n[a]\nz = 3\n")
+    let ok = silt::ini_remove_section(&mut d, "")
+    let w = written(&d)
+    return ok && same(&w, "; c\n[a]\nz = 3\n")
+}
+
+fn test_inifile_parse_error() -> bool {
+    let data = b("[s]\n\"\n")
+    let o = silt::ini_options()
+    match silt::ini_parse(&data, "x.ini", &o) {
+        Ok(d) => { return false }
+        Err(e) => {
+            let t = render_err(&e)
+            return same(&t, "ERR x.ini:2: expected key = value")
+        }
+    }
+}
+
+fn test_inifile_untouched_lines_identical_after_many_sets() -> bool {
+    let text = "# Settings\n\n[server]   ; main\n\thost=a  \n  port : 1\n\n# logging\n[log]\nlevel = info  \n"
+    var d = doc(&text)
+    let a = silt::ini_set(&mut d, "server", "port", "2")
+    let c = silt::ini_set(&mut d, "log", "file", "/var/log/x")
+    let e = silt::ini_set(&mut d, "server", "workers", "4")
+    let w = written(&d)
+    return a && c && e && same(&w, "# Settings\n\n[server]   ; main\n\thost=a  \n  port : 2\n  workers : 4\n\n# logging\n[log]\nlevel = info  \nfile = /var/log/x\n")
+}
+
+// A tiny deterministic generator for property tests.
+fn next_rand(state: &mut i64) -> i32 {
+    let s = *state * 6364136223846793005 + 1442695040888963407
+    *state = s
+    var v = s / 65536
+    if v < 0 {
+        v = 0 - v
+    }
+    return (v % 1000000) as i32
+}
+
+fn random_value(state: &mut i64) -> bytes {
+    let pieces = split("a|Z|7| |\t|=|:|;|#|\"|'|\\|\n|\r|[x]|é|,")
+    var v: bytes = seq_new()
+    let n = next_rand(state) % 9
+    for i in 0..n {
+        let p = &pieces[next_rand(state) % len(pieces)]
+        std::append_bytes(&mut v, p)
+    }
+    return v
+}
+
+fn set_round_trip(o: &IniOptions, seed: i64) -> bool {
+    var state = seed
+    var d = doc_with("; c\n[s]\na = 1 \n\n[t]\nb = 2\n", o)
+    var expect = silt::new_config()
+    let s1 = b("s")
+    let s2 = b("t")
+    for i in 0..60 {
+        let v = random_value(&mut state)
+        var sec = std::clone_bytes(&s1)
+        if next_rand(&mut state) % 2 == 0 {
+            sec = std::clone_bytes(&s2)
+        }
+        var key = b("k")
+        std::append_i64_decimal(&mut key, (next_rand(&mut state) % 6) as i64)
+        if silt::ini_set_bytes(&mut d, &sec, &key, &v) {
+            var name = std::clone_bytes(&sec)
+            push(name, '.')
+            std::append_bytes(&mut name, &key)
+            silt::set_bytes(&mut expect, &name, &v)
+        }
+    }
+    let w = written(&d)
+    match silt::ini_load(&w, "f", o) {
+        Ok(cfg) => {
+            for i in 0..len(expect.entries) {
+                var name: bytes = seq_new()
+                let ok = silt::entry_name(&expect, i, &mut name)
+                let at = silt::find(&cfg, &name)
+                var got: bytes = seq_new()
+                let has = silt::entry_value(&cfg, at, &mut got)
+                let e = &expect.entries[i]
+                if !has || !std::bytes_eq(&got, &e.value) {
+                    print(&name)
+                    print(&got)
+                    print(&w)
+                    return false
+                }
+            }
+            return true
+        }
+        Err(e) => {
+            print(&w)
+            return false
+        }
+    }
+}
+
+fn test_inifile_property_default_dialect() -> bool {
+    let o = silt::ini_options()
+    return set_round_trip(&o, 1) && set_round_trip(&o, 2) && set_round_trip(&o, 3)
+}
+
+fn test_inifile_property_inline_comments_and_continuation() -> bool {
+    var o = silt::ini_options()
+    o.inline_comments = true
+    o.continuation = true
+    o.single_quotes = true
+    return set_round_trip(&o, 4) && set_round_trip(&o, 5)
+}
+
+fn test_inifile_property_python() -> bool {
+    let o = silt::ini_options_python()
+    return set_round_trip(&o, 6) && set_round_trip(&o, 7)
+}
+
+fn test_inifile_property_git() -> bool {
+    let o = silt::ini_options_git()
+    return set_round_trip(&o, 8) && set_round_trip(&o, 9)
+}
+
+fn test_inifile_property_multiline_no_blank_lines() -> bool {
+    var o = silt::ini_options()
+    o.quotes = Quotes::Off
+    o.multiline = true
+    return set_round_trip(&o, 10) && set_round_trip(&o, 11)
+}
+
+// ---------------------------------------------------------------------------
+// INI: writing a Config
+// ---------------------------------------------------------------------------
+
+fn test_write_config_sections() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "server.port", "8080")
+    silt::set(&mut cfg, "name", "demo")
+    silt::set(&mut cfg, "log.level", "info")
+    silt::set(&mut cfg, "server.host", " spaced ")
+    let o = silt::ini_options()
+    var out: bytes = seq_new()
+    let ok = silt::ini_write_config(&cfg, &o, &mut out)
+    return ok && same(&out, "name = demo\n\n[server]\nport = 8080\nhost = \" spaced \"\n\n[log]\nlevel = info\n")
+}
+
+fn test_write_config_round_trip() -> bool {
+    let cfg = cfg_of("top = \"a\\nb\"\n[x.y]\nk = \"\\\"q\\\"\"\ne =\n")
+    let o = silt::ini_options()
+    var out: bytes = seq_new()
+    let ok = silt::ini_write_config(&cfg, &o, &mut out)
+    match silt::ini_load(&out, "f", &o) {
+        Ok(back) => {
+            let r1 = render(&cfg)
+            let r2 = render(&back)
+            return ok && same(&r2, "top=a\\nb|x.y.k=\"q\"|x.y.e=") && std::bytes_eq(&r1, &r2)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_write_config_git_subsections() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "remote.origin.url", "x")
+    let o = silt::ini_options_git()
+    var out: bytes = seq_new()
+    let ok = silt::ini_write_config(&cfg, &o, &mut out)
+    return ok && same(&out, "[remote \"origin\"]\nurl = x\n")
+}
+
+fn test_write_config_refuses() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "s.a=b", "1")
+    let o = silt::ini_options()
+    var out: bytes = seq_new()
+    let ok = silt::ini_write_config(&cfg, &o, &mut out)
+    var cfg2 = silt::new_config()
+    silt::set(&mut cfg2, "s.k", "a\nb")
+    var o2 = silt::ini_options()
+    o2.quotes = Quotes::Off
+    var out2: bytes = seq_new()
+    let ok2 = silt::ini_write_config(&cfg2, &o2, &mut out2)
+    return !ok && !ok2
+}
+
+fn test_write_config_flags() -> bool {
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    let data = b("[s]\nflag\nk = v\n")
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            var out: bytes = seq_new()
+            let ok = silt::ini_write_config(&cfg, &o, &mut out)
+            return ok && same(&out, "[s]\nflag\nk = v\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// .env files
+// ---------------------------------------------------------------------------
+
+fn test_dotenv_basic() -> bool {
+    let r = dotenv("A=1\nB = two\n  C\t=\tthree  \n")
+    return same(&r, "A=1|B=two|C=three")
+}
+
+fn test_dotenv_comments_and_blank_lines() -> bool {
+    let r = dotenv("# comment\n\n   # indented\nA=1\n\n")
+    return same(&r, "A=1")
+}
+
+fn test_dotenv_export_prefix() -> bool {
+    let r = dotenv("export A=1\nexport\tB=2\nexport=3\nexporter=4\n")
+    return same(&r, "A=1|B=2|export=3|exporter=4")
+}
+
+fn test_dotenv_inline_comments() -> bool {
+    let r = dotenv("A=b#c\nB=b #c\nC= #c\nD=#nocomment\nE=x\t# tab\n")
+    return same(&r, "A=b#c|B=b|C=|D=#nocomment|E=x")
+}
+
+fn test_dotenv_single_quotes() -> bool {
+    let r = dotenv("A='  raw $HOME \\n '\nB='it\\'s'\nC='back\\\\slash'\nD='x' # c\n")
+    return same(&r, "A=  raw $HOME \\n |B=it's|C=back\\slash|D=x")
+}
+
+fn test_dotenv_double_quotes_escapes() -> bool {
+    let r = dotenv("A=\"tab\\tnl\\nq\\\"s\\'b\\\\ \\x\"\n")
+    return same(&r, "A=tab\\tnl\\nq\"s'b\\ \\x")
+}
+
+fn test_dotenv_double_quotes_all_escapes() -> bool {
+    let data = b("A=\"\\a\\b\\f\\v\\r\"\n")
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&data, "e", &o, &env) {
+        Ok(cfg) => {
+            var v: bytes = seq_new()
+            let ok = silt::get(&cfg, "A", &mut v)
+            return ok && len(v) == 5 && v[0] == 7 && v[1] == 8 && v[2] == 12 && v[3] == 11 && v[4] == 13
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_dotenv_multiline_quotes() -> bool {
+    let r = dotenv("A=\"line one\nline two\"\nB='x\ny'\nC=3\n")
+    return same(&r, "A=line one\\nline two|B=x\\ny|C=3")
+}
+
+fn test_dotenv_multiline_line_numbers() -> bool {
+    let data = b("A=\"1\n2\n3\"\nB=4\n")
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&data, "app.env", &o, &env) {
+        Ok(cfg) => {
+            let oa = origin(&cfg, "A")
+            let ob = origin(&cfg, "B")
+            return same(&oa, "app.env:1") && same(&ob, "app.env:4")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_dotenv_crlf() -> bool {
+    let r = dotenv("A=1\r\nB=\"x\r\ny\"\r\nC='z' \r\n")
+    return same(&r, "A=1|B=x\\ny|C=z")
+}
+
+fn test_dotenv_flag_without_equals() -> bool {
+    let r = dotenv("A\nB # c\nC=1\n")
+    return same(&r, "A!|B!|C=1")
+}
+
+fn test_dotenv_empty_values() -> bool {
+    let r = dotenv("A=\nB=''\nC=\"\"\nD=   \n")
+    return same(&r, "A=|B=|C=|D=")
+}
+
+fn test_dotenv_duplicate_last_wins() -> bool {
+    let r = dotenv("A=1\nB=2\nA=3\n")
+    return same(&r, "A=3|B=2")
+}
+
+fn test_dotenv_bad_key() -> bool {
+    let r = dotenv("A=1\nB$C=2\n")
+    return same(&r, "ERR .env:2: invalid variable name \"B$C\"")
+}
+
+fn test_dotenv_dotted_and_dashed_keys() -> bool {
+    let r = dotenv("a.b-c=1\n_X9=2\n9Z=3\n")
+    return same(&r, "a.b-c=1|_X9=2|9Z=3")
+}
+
+fn test_dotenv_missing_separator() -> bool {
+    let r = dotenv("A B\n")
+    return same(&r, "ERR .env:1: expected key = value")
+}
+
+fn test_dotenv_empty_key() -> bool {
+    let r = dotenv("=1\n")
+    return same(&r, "ERR .env:1: missing key before the separator")
+}
+
+fn test_dotenv_unterminated_quote() -> bool {
+    let r = dotenv("A=1\n\nB=\"never closed\nC=3\n")
+    return same(&r, "ERR .env:3: unterminated quoted value")
+}
+
+fn test_dotenv_trailing_text() -> bool {
+    let r = dotenv("A='x' y\n")
+    let ok = dotenv("A='x'   # fine\nB=\"y\"\t\n")
+    return same(&r, "ERR .env:1: unexpected text after the closing quote") && same(&ok, "A=x|B=y")
+}
+
+fn test_dotenv_expand_braced_and_bare() -> bool {
+    let r = dotenv("HOST=example.org\nPORT=80\nURL=http://${HOST}:$PORT/x\nQ=\"$HOST-${PORT}\"\n")
+    return same(&r, "HOST=example.org|PORT=80|URL=http://example.org:80/x|Q=example.org-80")
+}
+
+fn test_dotenv_expand_defaults() -> bool {
+    let r = dotenv("E=\nA=${UNSET:-d1}\nB=${UNSET-d2}\nC=${E:-d3}\nD=${E-d4}x\n")
+    return same(&r, "E=|A=d1|B=d2|C=d3|D=x")
+}
+
+fn test_dotenv_expand_nested_default() -> bool {
+    let r = dotenv("X=inner\nA=${U1:-${U2:-${X}}}\nB=${U1:-a${X}b}\n")
+    return same(&r, "X=inner|A=inner|B=ainnerb")
+}
+
+fn test_dotenv_expand_default_with_escaped_brace() -> bool {
+    let r = dotenv("A=${U:-a\\}b}\n")
+    return same(&r, "A=a}b")
+}
+
+fn test_dotenv_no_expansion_in_single_quotes() -> bool {
+    let r = dotenv("X=1\nA='$X ${X}'\n")
+    return same(&r, "X=1|A=$X ${X}")
+}
+
+fn test_dotenv_escaped_dollar() -> bool {
+    let r = dotenv("X=1\nA=\\$X\nB=\"\\${X}\"\nC=$\nD=a$ b$1\n")
+    return same(&r, "X=1|A=$X|B=${X}|C=$|D=a$ b$1")
+}
+
+fn test_dotenv_expand_uses_lines_above_only() -> bool {
+    let r = dotenv("A=$B\nB=1\nC=$B\n")
+    return same(&r, "A=|B=1|C=1")
+}
+
+fn test_dotenv_self_reference_reads_environment() -> bool {
+    let r = dotenv_env("PATH=$PATH:/opt/bin\nPATH=$PATH:/more\n", "PATH=/usr/bin")
+    return same(&r, "PATH=/usr/bin:/opt/bin:/more")
+}
+
+fn test_dotenv_file_before_environment() -> bool {
+    let r = dotenv_env("X=file\nA=$X\nB=$Y\n", "X=env;Y=envy")
+    return same(&r, "X=file|A=file|B=envy")
+}
+
+fn test_dotenv_env_first() -> bool {
+    var o = silt::dotenv_options()
+    o.env_first = true
+    let env = env_of("X=env")
+    let r = dotenv_full("X=file\nA=$X\n", &o, &env)
+    return same(&r, "X=file|A=env")
+}
+
+fn test_dotenv_flag_is_undefined_for_expansion() -> bool {
+    let r = dotenv("F\nA=${F:-dflt}\n")
+    return same(&r, "F!|A=dflt")
+}
+
+fn test_dotenv_undefined_keep() -> bool {
+    var o = silt::dotenv_options()
+    o.undefined = Undefined::Keep
+    let env = no_env()
+    let r = dotenv_full("A=$NOPE/${ALSO}/${X:-d}\n", &o, &env)
+    return same(&r, "A=$NOPE/${ALSO}/d")
+}
+
+fn test_dotenv_undefined_error() -> bool {
+    var o = silt::dotenv_options()
+    o.undefined = Undefined::Error
+    let env = no_env()
+    let r = dotenv_full("A=1\nB=\"x ${MISSING} y\"\n", &o, &env)
+    return same(&r, "ERR .env:2: MISSING: undefined variable")
+}
+
+fn test_dotenv_undefined_error_not_for_unused_default() -> bool {
+    var o = silt::dotenv_options()
+    o.undefined = Undefined::Error
+    let env = env_of("SET=1")
+    let r = dotenv_full("A=${SET:-$MISSING}\n", &o, &env)
+    return same(&r, "A=1")
+}
+
+fn test_dotenv_bad_substitution() -> bool {
+    let a = dotenv("A=${}\n")
+    let c = dotenv("A=${X\n")
+    let d = dotenv("A=${X:?err}\n")
+    let e = dotenv("A=${1X}\n")
+    let f = dotenv("A=${X:-open\n")
+    return same(&a, "ERR .env:1: malformed ${...} substitution") && same(&c, "ERR .env:1: malformed ${...} substitution") && same(&d, "ERR .env:1: malformed ${...} substitution") && same(&e, "ERR .env:1: malformed ${...} substitution") && same(&f, "ERR .env:1: malformed ${...} substitution")
+}
+
+fn test_dotenv_too_deep() -> bool {
+    var text = b("A=")
+    for i in 0..20 {
+        std::append_str(&mut text, "${U:-")
+    }
+    push(text, 'x')
+    for i in 0..20 {
+        push(text, '}')
+    }
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&text, ".env", &o, &env) {
+        Ok(cfg) => { return false }
+        Err(e) => {
+            let t = render_err(&e)
+            return same(&t, "ERR .env:1: substitutions nested too deeply")
+        }
+    }
+}
+
+fn test_dotenv_nesting_within_limit() -> bool {
+    var text = b("A=")
+    for i in 0..15 {
+        std::append_str(&mut text, "${U:-")
+    }
+    push(text, 'x')
+    for i in 0..15 {
+        push(text, '}')
+    }
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&text, ".env", &o, &env) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            return same(&r, "A=x")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_dotenv_expand_off() -> bool {
+    var o = silt::dotenv_options()
+    o.expand = false
+    let env = env_of("X=1")
+    let r = dotenv_full("A=$X ${X}\nB=\"\\$X\"\n", &o, &env)
+    return same(&r, "A=$X ${X}|B=\\$X")
+}
+
+fn test_dotenv_bom() -> bool {
+    var data: bytes = seq_new()
+    push(data, 239)
+    push(data, 187)
+    push(data, 191)
+    std::append_str(&mut data, "A=1\n")
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&data, "e", &o, &env) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            return same(&r, "A=1")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_dotenv_nul_and_invalid_utf8_values() -> bool {
+    var data = b("A=x")
+    push(data, 0)
+    push(data, 255)
+    std::append_str(&mut data, "y\n")
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&data, "e", &o, &env) {
+        Ok(cfg) => {
+            var v: bytes = seq_new()
+            let ok = silt::get(&cfg, "A", &mut v)
+            return ok && len(v) == 4 && v[1] == 0 && v[2] == 255
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_dotenv_no_final_newline() -> bool {
+    let r = dotenv("A=1\nB='2'")
+    return same(&r, "A=1|B=2")
+}
+
+fn test_dotenv_dollar_at_end() -> bool {
+    let r = dotenv("A=price$\nB=\"$\"\n")
+    return same(&r, "A=price$|B=$")
+}
+
+fn test_dotenv_many_lines() -> bool {
+    var data: bytes = seq_new()
+    for i in 0..20000 {
+        std::append_str(&mut data, "K")
+        std::append_i64_decimal(&mut data, i as i64)
+        std::append_str(&mut data, "=${K0}x\n")
+    }
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&data, "e", &o, &env) {
+        Ok(cfg) => {
+            let v = get(&cfg, "K19999")
+            return silt::count(&cfg) == 20000 && same(&v, "xx")
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// .properties files
+// ---------------------------------------------------------------------------
+
+fn test_props_separators() -> bool {
+    let r = props("a=1\nb:2\nc 3\nd = 4\ne : 5\nf\t\t6\ng =  = x\n")
+    return same(&r, "a=1|b=2|c=3|d=4|e=5|f=6|g== x")
+}
+
+fn test_props_key_only() -> bool {
+    let r = props("alone\nalso =\n")
+    return same(&r, "alone=|also=")
+}
+
+fn test_props_comments_and_blank() -> bool {
+    let r = props("# c\n! also\n   # indented\n\n\t\nk=v\n")
+    return same(&r, "k=v")
+}
+
+fn test_props_escapes() -> bool {
+    let r = props("k\\ with\\ spaces=v\\tw\\nx\\ry\\fz\\\\\\q\nk\\=e\\:y=1\n")
+    return same(&r, "k with spaces=v\\tw\\nx\\ry\x0cz\\q|k=e:y=1")
+}
+
+fn test_props_unicode_escapes() -> bool {
+    let r = props("a=\\u0041\\u00e9\\u20AC\nb=\\ud83d\\ude00\n")
+    return same(&r, "a=Aé€|b=😀")
+}
+
+fn test_props_lone_surrogates() -> bool {
+    let r = props("a=\\ud83dx\nb=\\ude00\nc=\\ud83d\\ud83d\\ude00\n")
+    return same(&r, "a=�x|b=�|c=�😀")
+}
+
+fn test_props_bad_unicode() -> bool {
+    let a = props("ok=1\nk=\\u12\n")
+    let c = props("k=\\uzzzz\n")
+    let d = props("\\u00g1=x\n")
+    return same(&a, "ERR t.properties:2: malformed \\uXXXX escape") && same(&c, "ERR t.properties:1: malformed \\uXXXX escape") && same(&d, "ERR t.properties:1: malformed \\uXXXX escape")
+}
+
+fn test_props_continuation() -> bool {
+    let r = props("fruits = apple, \\\n    banana, \\\n\tcherry\nnext=1\n")
+    return same(&r, "fruits=apple, banana, cherry|next=1")
+}
+
+fn test_props_continuation_values() -> bool {
+    let data = b("list = a, \\\n    b\nnext=1\n")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let v = get(&cfg, "list")
+            let n = get(&cfg, "next")
+            return same(&v, "a, b") && same(&n, "1")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_even_backslashes_do_not_continue() -> bool {
+    let data = b("a=x\\\\\nb=y\n")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let a = get(&cfg, "a")
+            let c = get(&cfg, "b")
+            return same(&a, "x\\") && same(&c, "y")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_continuation_into_comment_like_line() -> bool {
+    let data = b("a=x\\\n  # not a comment\n")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let a = get(&cfg, "a")
+            return same(&a, "x# not a comment")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_comment_does_not_continue() -> bool {
+    let data = b("# c \\\nk=v\n")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            return same(&r, "k=v")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_continuation_at_eof() -> bool {
+    let data = b("a=x\\")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let a = get(&cfg, "a")
+            return same(&a, "x")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_line_endings() -> bool {
+    let data = b("a=1\rb=2\r\nc=3\n")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            let oc = origin(&cfg, "c")
+            return same(&r, "a=1|b=2|c=3") && same(&oc, "p:3")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_dotted_names_split() -> bool {
+    let data = b("server.port=8080\nname=x\n")
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            let e = &cfg.entries[0]
+            let p = get(&cfg, "server.port")
+            return std::bytes_eq_str(&e.section, "server") && std::bytes_eq_str(&e.key, "port") && same(&p, "8080")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_latin1() -> bool {
+    var data = b("k=caf")
+    push(data, 233)
+    push(data, '\n')
+    let latin = props_with(&data, true)
+    let raw = props_with(&data, false)
+    var want_raw = b("k=caf")
+    push(want_raw, 233)
+    return same(&latin, "k=café") && std::bytes_eq(&raw, &want_raw)
+}
+
+fn test_props_utf8_mode_skips_bom() -> bool {
+    var data: bytes = seq_new()
+    push(data, 239)
+    push(data, 187)
+    push(data, 191)
+    std::append_str(&mut data, "k=v\n")
+    let r = props_with(&data, false)
+    return same(&r, "k=v")
+}
+
+fn test_props_duplicates_last_wins() -> bool {
+    let r = props("a=1\nb=2\na=3\n")
+    return same(&r, "a=3|b=2")
+}
+
+fn test_props_origin_line_of_logical_start() -> bool {
+    let data = b("\n# c\na=1\\\n 2\nb=3\n")
+    match silt::properties_load(&data, "x.properties", false) {
+        Ok(cfg) => {
+            let oa = origin(&cfg, "a")
+            let ob = origin(&cfg, "b")
+            return same(&oa, "x.properties:3") && same(&ob, "x.properties:5")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_props_write_escapes() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "a key", " lead=x:y#z!\t\n")
+    silt::set(&mut cfg, "path", "C:\\dir")
+    var out: bytes = seq_new()
+    let ok = silt::properties_write(&cfg, false, &mut out)
+    return ok && same(&out, "a\\ key=\\ lead\\=x\\:y\\#z\\!\\t\\n\npath=C\\:\\\\dir\n")
+}
+
+fn test_props_write_ascii() -> bool {
+    var cfg = silt::new_config()
+    silt::set(&mut cfg, "k", "é€😀")
+    var out: bytes = seq_new()
+    let ok = silt::properties_write(&cfg, true, &mut out)
+    var raw: bytes = seq_new()
+    let ok2 = silt::properties_write(&cfg, false, &mut raw)
+    return ok && same(&out, "k=\\u00E9\\u20AC\\uD83D\\uDE00\n") && ok2 && same(&raw, "k=é€😀\n")
+}
+
+fn test_props_write_ascii_refuses_invalid_utf8() -> bool {
+    var cfg = silt::new_config()
+    let n = b("k")
+    var v: bytes = seq_new()
+    push(v, 255)
+    silt::set_bytes(&mut cfg, &n, &v)
+    var out: bytes = seq_new()
+    let ok = silt::properties_write(&cfg, true, &mut out)
+    var out2: bytes = seq_new()
+    let ok2 = silt::properties_write(&cfg, false, &mut out2)
+    return !ok && ok2
+}
+
+fn test_props_write_round_trip() -> bool {
+    let text = "a\\ b=\\ x\\ty\ne\\:f=g\\=h\n#c\nu=\\u00e9\\u0001\nempty=\n"
+    let data = b(&text)
+    match silt::properties_load(&data, "p", false) {
+        Ok(cfg) => {
+            var out: bytes = seq_new()
+            let ok = silt::properties_write(&cfg, true, &mut out)
+            match silt::properties_load(&out, "p2", true) {
+                Ok(back) => {
+                    let r1 = render(&cfg)
+                    let r2 = render(&back)
+                    return ok && std::bytes_eq(&r1, &r2)
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The environment and overrides
+// ---------------------------------------------------------------------------
+
+fn test_env_parse() -> bool {
+    let env = env_of("HOME=/home/u;EMPTY=;EQ=a=b;=nameless;NOEQUALS;HOME=second")
+    let r = render(&env)
+    let o = origin(&env, "HOME")
+    return same(&r, "HOME=/home/u|EMPTY=|EQ=a=b") && same(&o, "$HOME")
+}
+
+fn test_env_parse_trailing_nul_and_empty() -> bool {
+    var data = b("A=1")
+    push(data, 0)
+    let e1 = silt::env_parse(&data)
+    let empty: bytes = seq_new()
+    let e2 = silt::env_parse(&empty)
+    let r = render(&e1)
+    return same(&r, "A=1") && silt::count(&e2) == 0
+}
+
+fn test_environ_reads_process_environment() -> bool {
+    match silt::environ() {
+        Ok(env) => { return silt::count(&env) >= 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_env_map() -> bool {
+    let env = env_of("APP_SERVER__PORT=8080;APP_LOG_LEVEL=debug;OTHER=x;APP_=no;APP_A____B=no;APP_DB__Main__HOST=h;app_lower=no")
+    let m = silt::env_map(&env, "APP_", "__")
+    let r = render(&m)
+    let o = origin(&m, "server.port")
+    return same(&r, "server.port=8080|log_level=debug|db.main.host=h") && same(&o, "$APP_SERVER__PORT")
+}
+
+fn test_env_map_trailing_separator_skipped() -> bool {
+    let env = env_of("APP_X__=1;APP___X=2;APP_OK=3")
+    let m = silt::env_map(&env, "APP_", "__")
+    let r = render(&m)
+    return same(&r, "ok=3")
+}
+
+fn test_env_map_empty_separator() -> bool {
+    let env = env_of("APP_SERVER__PORT=1")
+    let m = silt::env_map(&env, "APP_", "")
+    let r = render(&m)
+    return same(&r, "server__port=1")
+}
+
+fn test_env_map_single_underscore_separator() -> bool {
+    let env = env_of("MY_A_B=1")
+    let m = silt::env_map(&env, "MY_", "_")
+    let r = render(&m)
+    return same(&r, "a.b=1")
+}
+
+fn test_env_map_keeps_dotenv_origin() -> bool {
+    let data = b("# vars\nAPP_DB__USER=me\n")
+    let o = silt::dotenv_options()
+    let env = no_env()
+    match silt::dotenv_load(&data, ".env", &o, &env) {
+        Ok(vars) => {
+            let m = silt::env_map(&vars, "APP_", "__")
+            let r = render(&m)
+            let org = origin(&m, "db.user")
+            return same(&r, "db.user=me") && same(&org, ".env:2")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_env_name() -> bool {
+    let n = b("server.port")
+    let v = silt::env_name("APP_", &n)
+    let m = b("log_level")
+    let w = silt::env_name("", &m)
+    return same(&v, "APP_SERVER__PORT") && same(&w, "LOG_LEVEL")
+}
+
+fn test_overrides() -> bool {
+    let a = split("server.port=9090|name=x=y|empty=")
+    match silt::overrides(&a) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            let o = origin(&cfg, "server.port")
+            return same(&r, "server.port=9090|name=x=y|empty=") && same(&o, "--set")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_overrides_errors() -> bool {
+    let a = split("ok=1|novalue")
+    let c = split("=1")
+    var t1: bytes = seq_new()
+    var t2: bytes = seq_new()
+    match silt::overrides(&a) {
+        Ok(cfg) => { }
+        Err(e) => { t1 = render_err(&e) }
+    }
+    match silt::overrides(&c) {
+        Ok(cfg) => { }
+        Err(e) => { t2 = render_err(&e) }
+    }
+    return same(&t1, "ERR --set: expected NAME=VALUE, found \"novalue\"") && same(&t2, "ERR --set: expected NAME=VALUE, found \"=1\"")
+}
+
+fn test_overrides_empty() -> bool {
+    let a: [bytes] = seq_new()
+    match silt::overrides(&a) {
+        Ok(cfg) => { return silt::count(&cfg) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schemas and validation
+// ---------------------------------------------------------------------------
+
+fn app_schema() -> Schema {
+    var s = silt::new_schema()
+    let port = silt::field(&mut s, "server.port", ValueType::Int, "Port to listen on.")
+    silt::field_range(&mut s, port, 1, 65535)
+    silt::field_default(&mut s, port, "8080")
+    silt::field_alias(&mut s, port, "http_port")
+    let host = silt::field(&mut s, "server.host", ValueType::Str, "Address to bind.")
+    silt::field_default(&mut s, host, "127.0.0.1")
+    let timeout = silt::field(&mut s, "server.timeout", ValueType::Duration, "Request timeout.")
+    silt::field_default(&mut s, timeout, "30s")
+    silt::field_range(&mut s, timeout, 1000, 600000)
+    let body = silt::field(&mut s, "server.max_body", ValueType::Size, "Largest request body.")
+    silt::field_default(&mut s, body, "1MiB")
+    let level = silt::field(&mut s, "log.level", ValueType::Enum, "Log level.")
+    silt::field_allowed(&mut s, level, "debug, info, warn, error")
+    silt::field_default(&mut s, level, "info")
+    let color = silt::field(&mut s, "log.color", ValueType::Bool, "Colour the output.")
+    let ratio = silt::field(&mut s, "sample_ratio", ValueType::Float, "Fraction of requests traced.")
+    let peers = silt::field(&mut s, "cluster.peers", ValueType::List, "Other nodes.")
+    let pw = silt::field(&mut s, "db.password", ValueType::Str, "Database password.")
+    silt::field_required(&mut s, pw)
+    silt::field_secret(&mut s, pw)
+    let user = silt::field(&mut s, "db.user", ValueType::Str, "Database user.")
+    silt::field_required(&mut s, user)
+    silt::field_alias(&mut s, user, "db.username")
+    return s
+}
+
+fn problems_text(s: &Schema, cfg: &Config) -> bytes {
+    let p = silt::validate(s, cfg)
+    var out: bytes = seq_new()
+    let n = silt::render_problems(&p, &mut out)
+    return out
+}
+
+fn test_schema_field_ids_and_find() -> bool {
+    let s = app_schema()
+    let a = b("server.port")
+    let al = b("http_port")
+    let no = b("nope")
+    return silt::schema_find(&s, &a) == 0 && silt::schema_find(&s, &al) == 0 && silt::schema_find(&s, &no) == -1 && len(s.fields) == 10
+}
+
+fn test_schema_redeclare_same_id() -> bool {
+    var s = silt::new_schema()
+    let a = silt::field(&mut s, "x", ValueType::Int, "one")
+    let c = silt::field(&mut s, "x", ValueType::Str, "two")
+    let f = &s.fields[0]
+    var kind_ok = false
+    match f.kind {
+        Str => { kind_ok = true }
+        _ => { }
+    }
+    return a == c && len(s.fields) == 1 && kind_ok && std::bytes_eq_str(&f.help, "two")
+}
+
+fn test_schema_bad_ids_ignored() -> bool {
+    var s = silt::new_schema()
+    silt::field_required(&mut s, 3)
+    silt::field_default(&mut s, -1, "x")
+    silt::field_range(&mut s, 9, 0, 1)
+    silt::field_allowed(&mut s, 9, "a")
+    silt::field_secret(&mut s, 9)
+    silt::field_alias(&mut s, 9, "a")
+    return len(s.fields) == 0 && std::map_len(&s.index) == 0
+}
+
+fn test_schema_alias_cannot_shadow() -> bool {
+    var s = silt::new_schema()
+    let a = silt::field(&mut s, "a", ValueType::Str, "")
+    let c = silt::field(&mut s, "c", ValueType::Str, "")
+    silt::field_alias(&mut s, c, "a")
+    silt::field_alias(&mut s, c, "old")
+    silt::field_alias(&mut s, a, "old")
+    let n = b("a")
+    let o = b("old")
+    let fa = &s.fields[a]
+    return silt::schema_find(&s, &n) == a && silt::schema_find(&s, &o) == c && len(fa.aliases) == 0
+}
+
+fn test_schema_defaults() -> bool {
+    let s = app_schema()
+    let d = silt::schema_defaults(&s)
+    let r = render(&d)
+    let o = origin(&d, "server.port")
+    return same(&r, "server.port=8080|server.host=127.0.0.1|server.timeout=30s|server.max_body=1MiB|log.level=info") && same(&o, "defaults")
+}
+
+fn test_validate_clean() -> bool {
+    let s = app_schema()
+    var cfg = silt::schema_defaults(&s)
+    let file = cfg_of("[db]\nuser = app\npassword = hunter2\n[log]\ncolor = yes\n[cluster]\npeers = a, b\n")
+    silt::merge_schema(&mut cfg, &file, &s)
+    let p = silt::validate(&s, &cfg)
+    return len(p) == 0
+}
+
+fn test_validate_missing_required() -> bool {
+    let s = app_schema()
+    let cfg = silt::schema_defaults(&s)
+    let t = problems_text(&s, &cfg)
+    return same(&t, "db.password: required setting is missing\ndb.user: required setting is missing\n")
+}
+
+fn test_validate_type_errors_with_origins() -> bool {
+    let s = app_schema()
+    let cfg = cfg_of("sample_ratio = lots\n[server]\nport = 99999\ntimeout = 1h\nmax_body = big\n[log]\nlevel = loud\ncolor = maybe\n[cluster]\npeers = \"open\n[db]\nuser = u\npassword = p\n")
+    let t = problems_text(&s, &cfg)
+    return same(&t, "app.ini:1: sample_ratio: \"lots\" is not a number\napp.ini:3: server.port: \"99999\" is out of range (expected 1 to 65535)\napp.ini:4: server.timeout: \"1h\" is out of range (expected 1000 to 600000 ms)\napp.ini:5: server.max_body: \"big\" is not a size (such as 512, 64k, 10MiB)\napp.ini:7: log.level: \"loud\" is not an allowed value (expected one of: debug, info, warn, error)\napp.ini:8: log.color: \"maybe\" is not a boolean (true/false, yes/no, on/off, 1/0)\napp.ini:10: cluster.peers: \"\\\"open\" is not a well-formed list\n")
+}
+
+fn test_validate_unknown_with_suggestion() -> bool {
+    let s = app_schema()
+    let cfg = cfg_of("[server]\nprot = 1\nzzzzzz = 2\n[db]\nuser = u\npassword = p\n")
+    let t = problems_text(&s, &cfg)
+    return same(&t, "app.ini:2: server.prot: unknown setting (did you mean server.port?)\napp.ini:3: server.zzzzzz: unknown setting\n")
+}
+
+fn test_validate_deprecated_alias_in_place() -> bool {
+    let s = app_schema()
+    let cfg = cfg_of("http_port = 70000\n[db]\nusername = u\npassword = p\n")
+    let p = silt::validate(&s, &cfg)
+    var out: bytes = seq_new()
+    let errors = silt::render_problems(&p, &mut out)
+    return errors == 1 && same(&out, "app.ini:1: warning: http_port: is a deprecated name; use server.port\napp.ini:1: http_port: \"70000\" is out of range (expected 1 to 65535)\napp.ini:3: warning: db.username: is a deprecated name; use db.user\n")
+}
+
+fn test_validate_deprecated_after_merge_schema() -> bool {
+    let s = app_schema()
+    var cfg = silt::schema_defaults(&s)
+    let file = cfg_of("http_port = 9000\n[db]\nusername = u\npassword = p\n")
+    silt::merge_schema(&mut cfg, &file, &s)
+    let port = get(&cfg, "server.port")
+    let o = origin(&cfg, "server.port")
+    let t = problems_text(&s, &cfg)
+    return same(&port, "9000") && same(&o, "app.ini:1") && same(&t, "app.ini:1: warning: http_port: is a deprecated name; use server.port\napp.ini:3: warning: db.username: is a deprecated name; use db.user\n")
+}
+
+fn test_merge_schema_alias_overrides_lower_layer() -> bool {
+    let s = app_schema()
+    var cfg = cfg_of("[server]\nport = 1\n")
+    var top = silt::new_config()
+    silt::set(&mut top, "http_port", "2")
+    silt::merge_schema(&mut cfg, &top, &s)
+    let r = render(&cfg)
+    let e = &cfg.entries[0]
+    return same(&r, "server.port=2") && std::bytes_eq_str(&e.was, "http_port")
+}
+
+fn test_merge_schema_current_name_clears_was() -> bool {
+    let s = app_schema()
+    var cfg = silt::new_config()
+    var a = silt::new_config()
+    silt::set(&mut a, "http_port", "2")
+    silt::merge_schema(&mut cfg, &a, &s)
+    var c = silt::new_config()
+    silt::set(&mut c, "server.port", "3")
+    silt::merge_schema(&mut cfg, &c, &s)
+    let e = &cfg.entries[0]
+    return len(e.was) == 0
+}
+
+fn test_validate_alias_satisfies_required() -> bool {
+    let s = app_schema()
+    let cfg = cfg_of("[db]\nusername = u\npassword = p\n")
+    let p = silt::validate(&s, &cfg)
+    var errors = 0
+    for i in 0..len(p) {
+        if !silt::is_warning(&p[i]) {
+            errors += 1
+        }
+    }
+    return len(p) == 1 && errors == 0
+}
+
+fn test_validate_flag_counts_as_bool_true() -> bool {
+    var s = silt::new_schema()
+    let v = silt::field(&mut s, "s.verbose", ValueType::Bool, "")
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    let data = b("[s]\nverbose\n")
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            let p = silt::validate(&s, &cfg)
+            return len(p) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_validate_ignore_case_config() -> bool {
+    let s = app_schema()
+    var cfg = cfg_of("[Server]\nPort = 80\n[DB]\nUser = u\nPassword = p\n")
+    silt::set_ignore_case(&mut cfg, true)
+    let p = silt::validate(&s, &cfg)
+    return len(p) == 0
+}
+
+fn test_validate_problem_fields() -> bool {
+    let s = app_schema()
+    let cfg = cfg_of("[server]\nport = x\n[db]\nuser = u\npassword = p\n")
+    let p = silt::validate(&s, &cfg)
+    if len(p) != 1 {
+        return false
+    }
+    let e = &p[0]
+    match e.kind {
+        NotInteger => {
+            return std::bytes_eq_str(&e.source, "app.ini") && e.line == 2 && std::bytes_eq_str(&e.name, "server.port") && std::bytes_eq_str(&e.value, "x")
+        }
+        _ => { return false }
+    }
+}
+
+fn test_validate_empty_schema_reports_everything_unknown() -> bool {
+    let s = silt::new_schema()
+    let cfg = cfg_of("a = 1\nb = 2\n")
+    let p = silt::validate(&s, &cfg)
+    return len(p) == 2
+}
+
+fn test_validate_ranges_on_sizes_and_open_bounds() -> bool {
+    var s = silt::new_schema()
+    let a = silt::field(&mut s, "a", ValueType::Size, "")
+    silt::field_range(&mut s, a, 1024, silt::i64_max())
+    let c = silt::field(&mut s, "c", ValueType::Int, "")
+    silt::field_range(&mut s, c, silt::i64_min(), 0)
+    let cfg = cfg_of("a = 1000\nc = 1\n")
+    let t = problems_text(&s, &cfg)
+    return same(&t, "app.ini:1: a: \"1000\" is out of range (expected at least 1024 bytes)\napp.ini:2: c: \"1\" is out of range (expected at most 0)\n")
+}
+
+fn test_render_problems_count() -> bool {
+    let empty: [Error] = seq_new()
+    var out: bytes = seq_new()
+    return silt::render_problems(&empty, &mut out) == 0 && len(out) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Generators: sample file, Markdown, dump
+// ---------------------------------------------------------------------------
+
+fn small_schema() -> Schema {
+    var s = silt::new_schema()
+    let name = silt::field(&mut s, "name", ValueType::Str, "Service name.")
+    silt::field_default(&mut s, name, "demo")
+    let port = silt::field(&mut s, "server.port", ValueType::Int, "Port | number.")
+    silt::field_range(&mut s, port, 1, 65535)
+    silt::field_default(&mut s, port, "8080")
+    silt::field_alias(&mut s, port, "port")
+    let key = silt::field(&mut s, "server.key", ValueType::Str, "TLS key.")
+    silt::field_required(&mut s, key)
+    silt::field_secret(&mut s, key)
+    let level = silt::field(&mut s, "log.level", ValueType::Enum, "")
+    silt::field_allowed(&mut s, level, "info, warn")
+    silt::field_default(&mut s, level, " spaced ")
+    return s
+}
+
+fn test_sample_ini() -> bool {
+    let s = small_schema()
+    var out: bytes = seq_new()
+    silt::sample_ini(&s, &mut out)
+    return same(&out, "; Service name.\n; string\nname = demo\n\n[server]\n; Port | number.\n; integer, 1 to 65535; formerly port\nport = 8080\n\n; TLS key.\n; string; required; secret\n;key =\n\n[log]\n; one of info, warn\nlevel = \" spaced \"\n")
+}
+
+fn test_sample_ini_parses_back() -> bool {
+    let s = small_schema()
+    var out: bytes = seq_new()
+    silt::sample_ini(&s, &mut out)
+    let o = silt::ini_options()
+    match silt::ini_load(&out, "sample.ini", &o) {
+        Ok(cfg) => {
+            let r = render(&cfg)
+            return same(&r, "name=demo|server.port=8080|log.level= spaced ")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_markdown_table() -> bool {
+    let s = small_schema()
+    var out: bytes = seq_new()
+    silt::markdown_table(&s, "APP_", &mut out)
+    return same(&out, "| Setting | Type | Default | Environment | Description |\n|---|---|---|---|---|\n| `name` | string | `demo` | `APP_NAME` | Service name. |\n| `server.port` | integer, 1 to 65535 | `8080` | `APP_SERVER__PORT` | Port \\| number. Formerly `port`. |\n| `server.key` | string |  | `APP_SERVER__KEY` | TLS key. Required. Secret. |\n| `log.level` | one of info, warn | ` spaced ` | `APP_LOG__LEVEL` |  |\n")
+}
+
+fn test_markdown_table_without_env() -> bool {
+    var s = silt::new_schema()
+    let a = silt::field(&mut s, "a", ValueType::Bool, "Flag with `ticks`.")
+    silt::field_required(&mut s, a)
+    let c = silt::field(&mut s, "c", ValueType::Str, "")
+    silt::field_default(&mut s, c, "x`y")
+    var out: bytes = seq_new()
+    silt::markdown_table(&s, "", &mut out)
+    return same(&out, "| Setting | Type | Default | Description |\n|---|---|---|---|\n| `a` | boolean |  | Flag with `ticks`. Required. |\n| `c` | string | `` x`y `` |  |\n")
+}
+
+fn test_dump_masks_secrets() -> bool {
+    let s = small_schema()
+    var cfg = silt::schema_defaults(&s)
+    let file = cfg_of("[server]\nkey = s3cr3t\n[db]\npassword = pw\napi_token = t\nhost = h\n")
+    silt::merge_schema(&mut cfg, &file, &s)
+    var out: bytes = seq_new()
+    silt::dump(&cfg, &s, &mut out)
+    return same(&out, "name         = demo  # defaults\nserver.port  = 8080  # defaults\nlog.level    = \" spaced \"  # defaults\nserver.key   = ********  # app.ini:2\ndb.password  = ********  # app.ini:4\ndb.api_token = ********  # app.ini:5\ndb.host      = h  # app.ini:6\n")
+}
+
+fn test_dump_quotes_odd_values_and_flags() -> bool {
+    var o = silt::ini_options()
+    o.allow_no_value = true
+    let data = b("[s]\nflag\ne =\nq = \"a\\nb\"\n")
+    let s = silt::new_schema()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => {
+            var out: bytes = seq_new()
+            silt::dump(&cfg, &s, &mut out)
+            return same(&out, "s.flag  # f:2\ns.e    = \"\"  # f:3\ns.q    = \"a\\nb\"  # f:4\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_looks_secret() -> bool {
+    let a = b("db.password")
+    let c = b("GITHUB_TOKEN")
+    let d = b("aws.secret_access_key")
+    let e = b("password_policy.min_length")
+    let f = b("server.host")
+    let g = b("x.ApiKey")
+    return silt::looks_secret(&a) && silt::looks_secret(&c) && silt::looks_secret(&d) && !silt::looks_secret(&e) && !silt::looks_secret(&f) && silt::looks_secret(&g)
+}
+
+// ---------------------------------------------------------------------------
+// Layering
+// ---------------------------------------------------------------------------
+
+fn layered(src: &silt::Sources, env_text: &str) -> bytes {
+    let s = app_schema()
+    let env = env_of(env_text)
+    match silt::load_layered(&s, src, &env) {
+        Ok(cfg) => {
+            var out: bytes = seq_new()
+            for i in 0..len(cfg.entries) {
+                var name: bytes = seq_new()
+                let ok = silt::entry_name(&cfg, i, &mut name)
+                std::append_bytes(&mut out, &name)
+                push(out, '=')
+                let e = &cfg.entries[i]
+                std::append_bytes(&mut out, &e.value)
+                std::append_str(&mut out, " @")
+                let k = silt::entry_origin(&cfg, i, &mut out)
+                push(out, '\n')
+            }
+            return out
+        }
+        Err(e) => { return render_err(&e) }
+    }
+}
+
+fn test_layering_order() -> bool {
+    let ini_path = b("tests/data/layer.ini")
+    let env_path = b("tests/data/layer.env")
+    var src = silt::sources()
+    src.ini_path = std::clone_bytes(&ini_path)
+    src.dotenv_path = std::clone_bytes(&env_path)
+    src.env_prefix = b("APP_")
+    src.overrides = split("server.timeout=7s")
+    let got = layered(&src, "APP_SERVER__TIMEOUT=8s;SECRET=pw;OTHER=1")
+    return same(&got, "server.port=1000 @tests/data/layer.ini:2\nserver.host=dotenv-host @tests/data/layer.env:1\nserver.timeout=7s @--set\nserver.max_body=1MiB @defaults\nlog.level=info @defaults\ndb.user=fileuser @tests/data/layer.ini:6\ndb.password=pw @tests/data/layer.env:3\n")
+}
+
+fn test_layering_environment_layer() -> bool {
+    var src = silt::sources()
+    src.env_prefix = b("APP_")
+    let got = layered(&src, "APP_LOG__LEVEL=debug;APP_HTTP_PORT=81")
+    return same(&got, "server.port=81 @$APP_HTTP_PORT\nserver.host=127.0.0.1 @defaults\nserver.timeout=30s @defaults\nserver.max_body=1MiB @defaults\nlog.level=debug @$APP_LOG__LEVEL\n")
+}
+
+fn test_layering_missing_files_skipped() -> bool {
+    var src = silt::sources()
+    src.ini_path = b("/nonexistent/silt/app.ini")
+    src.dotenv_path = b("/nonexistent/silt/.env")
+    let got = layered(&src, "")
+    return std::bytes_starts_with_str(&got, "server.port=8080 @defaults\n")
+}
+
+fn test_layering_missing_file_error() -> bool {
+    var src = silt::sources()
+    src.ini_path = b("/nonexistent/silt/app.ini")
+    src.skip_missing = false
+    let got = layered(&src, "")
+    return same(&got, "ERR /nonexistent/silt/app.ini: cannot read the file")
+}
+
+fn test_layering_parse_error_propagates() -> bool {
+    var src = silt::sources()
+    src.ini_path = b("tests/data/bad.ini")
+    let got = layered(&src, "")
+    return same(&got, "ERR tests/data/bad.ini:1: malformed section header")
+}
+
+fn test_layering_bad_override() -> bool {
+    var src = silt::sources()
+    src.overrides = split("nonsense")
+    let got = layered(&src, "")
+    return same(&got, "ERR --set: expected NAME=VALUE, found \"nonsense\"")
+}
+
+fn test_layering_then_validate() -> bool {
+    let s = app_schema()
+    var src = silt::sources()
+    src.env_prefix = b("APP_")
+    src.overrides = split("server.port=0|db.user=u|db.pasword=x")
+    let env = env_of("APP_DB__PASSWORD=pw")
+    match silt::load_layered(&s, &src, &env) {
+        Ok(cfg) => {
+            let t = problems_text(&s, &cfg)
+            return same(&t, "--set: server.port: \"0\" is out of range (expected 1 to 65535)\n--set: db.pasword: unknown setting (did you mean db.password?)\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_sources_defaults() -> bool {
+    let src = silt::sources()
+    return len(src.ini_path) == 0 && std::bytes_eq_str(&src.env_separator, "__") && src.skip_missing && len(src.overrides) == 0
+}
+
+fn test_inifile_set_new_key_aligns_separators() -> bool {
+    var d = doc("[smtp]\nhost    = a\nport    = 25\nuser    =\n")
+    let ok = silt::ini_set(&mut d, "smtp", "tls", "on")
+    let ok2 = silt::ini_set(&mut d, "smtp", "password", "x")
+    let w = written(&d)
+    return ok && ok2 && same(&w, "[smtp]\nhost    = a\nport    = 25\nuser    =\ntls     = on\npassword = x\n")
+}
+
+fn test_inifile_set_new_key_copies_tight_style() -> bool {
+    var d = doc("[s]\na=1\n")
+    let ok = silt::ini_set(&mut d, "s", "bb", "2")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na=1\nbb=2\n")
+}
+
+fn test_inifile_set_new_empty_value_has_no_trailing_space() -> bool {
+    var d = doc("[s]\na = 1\n")
+    let ok = silt::ini_set(&mut d, "s", "b", "")
+    let w = written(&d)
+    return ok && same(&w, "[s]\na = 1\nb =\n")
+}
+
+fn test_inifile_get_bytes() -> bool {
+    let o = silt::ini_options_git()
+    let d = doc_with("[Remote \"Origin\"]\n\tURL = x\n", &o)
+    let s = b("remote.Origin")
+    let k = b("url")
+    var v: bytes = seq_new()
+    let ok = silt::ini_get_bytes(&d, &s, &k, &mut v)
+    return ok && same(&v, "x")
+}
+
+fn test_inifile_refused_set_changes_nothing_after_open_end() -> bool {
+    var o = silt::ini_options()
+    o.continuation = true
+    o.quotes = Quotes::Off
+    var d = doc_with("[s]\na = x\\", &o)
+    let refused = silt::ini_set(&mut d, "s", "b", "1\n2")
+    let w1 = written(&d)
+    let ok = silt::ini_set(&mut d, "s", "b", "2")
+    let w2 = written(&d)
+    let data = std::clone_bytes(&w2)
+    var r: bytes = seq_new()
+    match silt::ini_load(&data, "f", &o) {
+        Ok(cfg) => { r = render(&cfg) }
+        Err(e) => { }
+    }
+    return !refused && same(&w1, "[s]\na = x\\") && ok && same(&r, "s.a=x|s.b=2")
+}

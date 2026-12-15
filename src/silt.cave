@@ -1,0 +1,5322 @@
+// Silt — application configuration from INI, .env and .properties files and
+// the environment.
+//
+// Silt reads INI files, `.env` files, Java `.properties` files, environment
+// variables and `--set` arguments into one store, a `Config`, checks it
+// against a `Schema`, and reads typed values back out of it:
+//
+//     let data = silt::read_file("app.ini")?
+//     let options = silt::ini_options()
+//     let cfg = silt::ini_load(&data, "app.ini", &options)?
+//     let port = silt::get_i64(&cfg, "server.port", 1, 65535)?
+//
+// A `Config` is an ordered list of entries. An entry has a section, a key, a
+// value (bytes) and an origin: the name of the source it came from and a line
+// number. A setting is identified by its dotted name, `section.key` (just
+// `key` when the section is empty), so `[server] port = 1` in an INI file,
+// `server.port=1` in a properties file and `APP_SERVER__PORT=1` in the
+// environment are the same setting, and `merge` lays one source over another.
+//
+// The parts:
+//   - the store: `new_config`, `set`, `get`, `find`, `remove`, `merge`,
+//     `origin`, `sections`, `keys`, `set_ignore_case`;
+//   - INI: `ini_parse` gives an `IniFile` that keeps every line, so
+//     `ini_set` and `ini_write` change values without touching comments,
+//     blank lines or order; `ini_load` gives a `Config` directly;
+//     `ini_write_config` writes a `Config` as INI;
+//   - `.env`: `dotenv_load`, with `$VAR` and `${VAR:-default}` expansion;
+//   - `.properties`: `properties_load`, `properties_write`;
+//   - the environment: `environ`, `env_parse`, `env_map`; `overrides` for
+//     `--set name=value` arguments;
+//   - typed access: `get_str`, `get_i64`, `get_f64`, `get_bool`,
+//     `get_duration_ms`, `get_size_bytes`, `get_list`, `get_enum`, each also
+//     as `_opt` and `_or`, and the `parse_` functions behind them;
+//   - a `Schema` with `validate`, `render_problems`, `sample_ini`,
+//     `markdown_table` and `dump`;
+//   - `load_layered`: defaults <- INI file <- .env file <- environment <-
+//     `--set`, each layer with `merge_schema`.
+//
+// Rules that hold for every function here:
+//   - No input makes a function trap. Values, keys and section names are
+//     bytes: NUL bytes and invalid UTF-8 pass through unchanged. Malformed
+//     input is an `Err(Error)` with a kind, the source name and a line.
+//   - An index that names nothing (such as the -1 that `find` returns) reads
+//     as "absent" everywhere.
+//   - Reading takes time linear in the input, given that name hashes spread
+//     (`std::Map` uses FNV-1a, which is not keyed).
+//   - Input longer than `max_input_len()` bytes is `ErrorKind::TooLarge`.
+
+use std::Option
+use std::Result
+use std::Map
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// What went wrong while reading a source or a value.
+pub enum ErrorKind {
+    /// A file could not be read.
+    Io,
+    /// The input is longer than `max_input_len()` bytes.
+    TooLarge,
+    /// INI: a `[section]` line is malformed or names nothing.
+    BadSection,
+    /// A line has a separator but no key before it.
+    EmptyKey,
+    /// A line is neither a comment, a section nor `key = value`.
+    MissingSeparator,
+    /// INI: a key appears before any section and `global_keys` is off.
+    NoSection,
+    /// INI: a key appears twice and the policy is `Duplicates::Error`.
+    DuplicateKey,
+    /// A quoted value has no closing quote.
+    UnterminatedQuote,
+    /// An unknown backslash escape in a quoted value.
+    BadEscape,
+    /// Text follows the closing quote of a value.
+    TrailingText,
+    /// `.env`: a name with a character outside the allowed set.
+    BadKey,
+    /// `.env`: a malformed `${...}`.
+    BadSubstitution,
+    /// `.env`: a variable is not defined and the policy is `Undefined::Error`.
+    UndefinedVariable,
+    /// `.env`: `${A:-${B:-...}}` defaults nested too deeply.
+    TooDeep,
+    /// A `--set` argument without a value or without `name=value`.
+    BadOverride,
+    /// Typed access: the setting is not there.
+    Missing,
+    /// Typed access: the value is not an integer.
+    NotInteger,
+    /// Typed access: the value is not a number.
+    NotNumber,
+    /// Typed access: the value is not one of the boolean words.
+    NotBool,
+    /// Typed access: the value is not a duration such as `1h30m`.
+    NotDuration,
+    /// Typed access: the value is not a size such as `10MiB`.
+    NotSize,
+    /// Typed access: the value is not a well-formed list.
+    NotList,
+    /// Typed access: the value is not one of the allowed words.
+    NotAllowed,
+    /// Typed access: the value is outside the given range.
+    OutOfRange,
+    /// `.properties`: a malformed `\uXXXX` escape.
+    BadUnicode,
+    /// Validation: a setting the schema does not know.
+    Unknown,
+    /// Validation (a warning): a setting is given under a deprecated name.
+    Deprecated,
+}
+
+/// An error with the place it happened.
+///
+///   - `source`: the source name given to the reader (`config.ini`), or the
+///     origin's source for a typed read; may be empty.
+///   - `line`: the 1-based line, or 0 when there is none.
+///   - `name`: the setting, key or variable concerned, or empty.
+///   - `value`: the offending value, or empty.
+///   - `hint`: more detail, or empty: the accepted range or words, the name
+///     meant (for `Unknown`), or the current name (for `Deprecated`).
+pub struct Error {
+    kind: ErrorKind,
+    source: bytes,
+    line: i32,
+    name: bytes,
+    value: bytes,
+    hint: bytes,
+}
+
+/// The largest input, in bytes, that a reader accepts: 256 MiB.
+pub fn max_input_len() -> i32 {
+    return 268435456
+}
+
+fn err_at(kind: ErrorKind, source: &[u8], line: i32) -> Error {
+    return Error { kind: kind, source: std::clone_bytes(source), line: line, name: seq_new(), value: seq_new(), hint: seq_new() }
+}
+
+fn err_full(kind: ErrorKind, source: &[u8], line: i32, name: &[u8], value: &[u8]) -> Error {
+    return Error {
+        kind: kind,
+        source: std::clone_bytes(source),
+        line: line,
+        name: std::clone_bytes(name),
+        value: std::clone_bytes(value),
+        hint: seq_new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == 12 || c == 11
+}
+
+fn is_blank(c: u8) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_name_start(c: u8) -> bool {
+    return is_alpha(c) || c == '_'
+}
+
+fn is_name_char(c: u8) -> bool {
+    return is_alpha(c) || is_digit(c) || c == '_'
+}
+
+fn hex_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c as i32) - 48
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c as i32) - 87
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c as i32) - 55
+    }
+    return -1
+}
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 {
+        return (48 + v) as u8
+    }
+    return (87 + v) as u8
+}
+
+// The first index at or after `from` that is not a space, tab or other
+// in-line whitespace.
+fn skip_space(s: &[u8], from: i32) -> i32 {
+    var i = from
+    while i < len(s) && is_space(s[i]) {
+        i += 1
+    }
+    return i
+}
+
+// The end of `s` with trailing whitespace (newlines included) removed, never
+// below `from`.
+fn trim_end(s: &[u8], from: i32) -> i32 {
+    var e = len(s)
+    while e > from && (is_space(s[e - 1]) || s[e - 1] == '\n') {
+        e -= 1
+    }
+    return e
+}
+
+fn append_lower(out: &mut bytes, s: &[u8]) {
+    for c in s {
+        push(out, std::ascii_lower(c))
+    }
+}
+
+fn find_byte(s: &[u8], c: u8, from: i32) -> i32 {
+    var i = from
+    while i < len(s) {
+        if s[i] == c {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn last_dot(s: &[u8]) -> i32 {
+    var i = len(s) - 1
+    while i > 0 {
+        if s[i] == '.' {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+fn eq_ignore_case_str(a: &[u8], s: &str) -> bool {
+    if len(a) != len(s) {
+        return false
+    }
+    for i in 0..len(a) {
+        if std::ascii_lower(a[i]) != std::ascii_lower(s[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Append `value` in double quotes for a message: `"` and `\` escaped, control
+// bytes as `\xHH`, bytes above 0x7e as they are when the value is UTF-8 and as
+// `\xHH` otherwise. At most 80 bytes of the value are shown.
+fn append_quoted(out: &mut bytes, value: &[u8]) {
+    let copy = std::clone_bytes(value)
+    let utf8 = is_utf8(copy)
+    var n = len(value)
+    var cut = false
+    if n > 80 {
+        n = 80
+        while n > 0 && value[n] >= 128 && value[n] < 192 {
+            n -= 1
+        }
+        cut = true
+    }
+    push(out, '"')
+    for i in 0..n {
+        let c = value[i]
+        if c == '"' || c == '\\' {
+            push(out, '\\')
+            push(out, c)
+        } else if c == '\n' {
+            std::append_str(out, "\\n")
+        } else if c == '\t' {
+            std::append_str(out, "\\t")
+        } else if c < 32 || c == 127 || (c >= 128 && !utf8) {
+            std::append_str(out, "\\x")
+            push(out, hex_digit((c as i32) / 16))
+            push(out, hex_digit((c as i32) % 16))
+        } else {
+            push(out, c)
+        }
+    }
+    if cut {
+        std::append_str(out, "...")
+    }
+    push(out, '"')
+}
+
+// Append a name for a message: as it is when it is printable ASCII or UTF-8
+// without control bytes, quoted otherwise.
+fn append_plain(out: &mut bytes, name: &[u8]) {
+    let copy = std::clone_bytes(name)
+    var plain = is_utf8(copy) && len(name) > 0 && len(name) <= 200
+    for c in name {
+        if c < 33 || c == 127 || c == '"' {
+            plain = false
+        }
+    }
+    if plain {
+        std::append_bytes(out, name)
+    } else {
+        append_quoted(out, name)
+    }
+}
+
+// Append text for a message: as it is when it is UTF-8 without control
+// bytes, quoted otherwise.
+fn append_text(out: &mut bytes, text: &[u8]) {
+    let copy = std::clone_bytes(text)
+    var plain = is_utf8(copy)
+    for c in text {
+        if c < 32 || c == 127 {
+            plain = false
+        }
+    }
+    if plain {
+        std::append_bytes(out, text)
+    } else {
+        append_quoted(out, text)
+    }
+}
+
+/// Read a whole file. An error has kind `Io`, the path as its source and the
+/// operating system's error number in `line` (0 when there is none).
+pub fn read_file(path: &str) -> Result<bytes, Error> {
+    match fs::read_all(path) {
+        Ok(data) => {
+            return Result::Ok(data)
+        }
+        Err(e) => {
+            let p = std::bytes_from_str(path)
+            var code = 0
+            match e {
+                Os(n) => { code = n }
+                _ => { }
+            }
+            return Result::Err(err_at(ErrorKind::Io, &p, code))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------
+
+/// One setting in a `Config`.
+///
+///   - `section`, `key`: as the source wrote them; the setting's name is
+///     `section.key`, or `key` alone when `section` is empty.
+///   - `value`: the value's bytes.
+///   - `source`: an index into `Config.sources`; `line`: the 1-based line in
+///     that source, or 0.
+///   - `flag`: the source gave the key without a value (`skip-networking`).
+///   - `was`: when `merge_schema` renamed a deprecated alias, the name the
+///     source used; empty otherwise.
+pub struct Entry {
+    section: bytes,
+    key: bytes,
+    value: bytes,
+    source: i32,
+    line: i32,
+    flag: bool,
+    was: bytes,
+}
+
+/// An ordered store of settings with a lookup index.
+///
+/// Read the fields freely (`entries` in insertion order, `sources` the source
+/// names), but change the store only through the functions, which keep the
+/// index in step.
+pub struct Config {
+    entries: [Entry],
+    index: Map<i32>,
+    sources: [bytes],
+    source_index: Map<i32>,
+    ignore_case: bool,
+}
+
+/// An empty store. Names are case-sensitive.
+pub fn new_config() -> Config {
+    return Config {
+        entries: seq_new(),
+        index: std::map_new(),
+        sources: seq_new(),
+        source_index: std::map_new(),
+        ignore_case: false,
+    }
+}
+
+fn append_name(out: &mut bytes, section: &[u8], key: &[u8]) {
+    if len(section) > 0 {
+        std::append_bytes(out, section)
+        push(out, '.')
+    }
+    std::append_bytes(out, key)
+}
+
+fn rebuild_index(cfg: &mut Config) {
+    cfg.index = std::map_new()
+    for i in 0..len(cfg.entries) {
+        var name: bytes = seq_new()
+        {
+            let e = &cfg.entries[i]
+            append_name(&mut name, &e.section, &e.key)
+        }
+        if cfg.ignore_case {
+            std::bytes_lower_ascii(&mut name)
+        }
+        let at = std::map_index_or_put(&mut cfg.index, &name, i)
+    }
+}
+
+/// Make name lookups ignore ASCII case (`true`) or not. When turning it on
+/// merges names that differ only in case, the earlier entry is the one found.
+pub fn set_ignore_case(cfg: &mut Config, ignore: bool) {
+    cfg.ignore_case = ignore
+    rebuild_index(cfg)
+}
+
+/// The id of the source called `name`, registering it if it is new. Ids are
+/// what `set_from` takes and what `Entry.source` holds.
+pub fn add_source(cfg: &mut Config, name: &[u8]) -> i32 {
+    let at = std::map_index(&cfg.source_index, name)
+    if at >= 0 {
+        return cfg.source_index.values[at]
+    }
+    let id = len(cfg.sources)
+    push(cfg.sources, std::clone_bytes(name))
+    let put = std::map_put(&mut cfg.source_index, name, id)
+    return id
+}
+
+/// The index in `cfg.entries` of the setting called `name` (`section.key`),
+/// or -1.
+pub fn find(cfg: &Config, name: &[u8]) -> i32 {
+    var at = -1
+    if cfg.ignore_case {
+        var folded: bytes = seq_new()
+        append_lower(&mut folded, name)
+        at = std::map_index(&cfg.index, &folded)
+    } else {
+        at = std::map_index(&cfg.index, name)
+    }
+    if at < 0 {
+        return -1
+    }
+    return cfg.index.values[at]
+}
+
+/// `find` for a section and a key given separately.
+pub fn find_in(cfg: &Config, section: &[u8], key: &[u8]) -> i32 {
+    var name: bytes = seq_new()
+    append_name(&mut name, section, key)
+    return find(cfg, &name)
+}
+
+fn lookup(cfg: &Config, name: &str) -> i32 {
+    let n = std::bytes_from_str(name)
+    return find(cfg, &n)
+}
+
+/// Whether the setting `name` is present.
+pub fn has(cfg: &Config, name: &str) -> bool {
+    return lookup(cfg, name) >= 0
+}
+
+/// The number of settings.
+pub fn count(cfg: &Config) -> i32 {
+    return len(cfg.entries)
+}
+
+/// Set a setting from bytes with an origin, and return its entry index.
+///
+/// If the name `section.key` is already present, that entry keeps its place
+/// and its spelling and takes the new value, origin and `flag`. Otherwise a
+/// new entry is appended. `source` is an id from `add_source`; an id that
+/// names no source is stored as it is and renders as an empty origin.
+pub fn set_from(cfg: &mut Config, section: &[u8], key: &[u8], value: &[u8], source: i32, line: i32, flag: bool) -> i32 {
+    let empty: bytes = seq_new()
+    return set_entry(cfg, section, key, value, source, line, flag, &empty)
+}
+
+fn set_entry(cfg: &mut Config, section: &[u8], key: &[u8], value: &[u8], source: i32, line: i32, flag: bool, was: &[u8]) -> i32 {
+    var name: bytes = seq_new()
+    append_name(&mut name, section, key)
+    if cfg.ignore_case {
+        std::bytes_lower_ascii(&mut name)
+    }
+    let at = std::map_index(&cfg.index, &name)
+    if at >= 0 {
+        let i = cfg.index.values[at]
+        {
+            let e = &mut cfg.entries[i]
+            e.value = std::clone_bytes(value)
+            e.source = source
+            e.line = line
+            e.flag = flag
+            e.was = std::clone_bytes(was)
+        }
+        return i
+    }
+    let i = len(cfg.entries)
+    push(cfg.entries, Entry {
+        section: std::clone_bytes(section),
+        key: std::clone_bytes(key),
+        value: std::clone_bytes(value),
+        source: source,
+        line: line,
+        flag: flag,
+        was: std::clone_bytes(was),
+    })
+    let put = std::map_put(&mut cfg.index, &name, i)
+    return i
+}
+
+/// Set `name` to `value`, with the origin `program`. A new name is split at
+/// its last dot into section and key (`a.b.c` is key `c` in section `a.b`).
+pub fn set(cfg: &mut Config, name: &str, value: &str) {
+    let n = std::bytes_from_str(name)
+    let v = std::bytes_from_str(value)
+    set_bytes(cfg, &n, &v)
+}
+
+/// `set` for a name and a value held as bytes.
+pub fn set_bytes(cfg: &mut Config, name: &[u8], value: &[u8]) {
+    let program = std::bytes_from_str("program")
+    let source = add_source(cfg, &program)
+    let dot = last_dot(name)
+    if dot < 0 {
+        let empty: bytes = seq_new()
+        let i = set_from(cfg, &empty, name, value, source, 0, false)
+    } else {
+        let i = set_from(cfg, name[0:dot], name[dot + 1:], value, source, 0, false)
+    }
+}
+
+/// Remove the setting `name`. Returns whether it was there. The entries after
+/// it move down one place, which takes time linear in the store.
+pub fn remove(cfg: &mut Config, name: &str) -> bool {
+    let n = std::bytes_from_str(name)
+    return remove_bytes(cfg, &n)
+}
+
+/// `remove` for a name held as bytes.
+pub fn remove_bytes(cfg: &mut Config, name: &[u8]) -> bool {
+    let i = find(cfg, name)
+    if i < 0 {
+        return false
+    }
+    let n = len(cfg.entries)
+    for j in i..n - 1 {
+        swap(cfg.entries, j, j + 1)
+    }
+    match pop(cfg.entries) {
+        Some(e) => { }
+        None => { }
+    }
+    rebuild_index(cfg)
+    return true
+}
+
+/// Append the value of `name` to `out`. Returns whether it is present.
+pub fn get(cfg: &Config, name: &str, out: &mut bytes) -> bool {
+    return entry_value(cfg, lookup(cfg, name), out)
+}
+
+/// `get` for a section and a key given separately.
+pub fn get_in(cfg: &Config, section: &str, key: &str, out: &mut bytes) -> bool {
+    let s = std::bytes_from_str(section)
+    let k = std::bytes_from_str(key)
+    return entry_value(cfg, find_in(cfg, &s, &k), out)
+}
+
+/// Append the value of entry `i` to `out`. False when `i` names no entry.
+pub fn entry_value(cfg: &Config, i: i32, out: &mut bytes) -> bool {
+    if i < 0 || i >= len(cfg.entries) {
+        return false
+    }
+    let e = &cfg.entries[i]
+    std::append_bytes(out, &e.value)
+    return true
+}
+
+/// Append the dotted name of entry `i` to `out`. False when `i` names no entry.
+pub fn entry_name(cfg: &Config, i: i32, out: &mut bytes) -> bool {
+    if i < 0 || i >= len(cfg.entries) {
+        return false
+    }
+    let e = &cfg.entries[i]
+    append_name(out, &e.section, &e.key)
+    return true
+}
+
+/// Append the origin of entry `i` to `out`: the source name, then `:LINE`
+/// when the entry has a line (`config.ini:12`). False when `i` names no entry.
+pub fn entry_origin(cfg: &Config, i: i32, out: &mut bytes) -> bool {
+    if i < 0 || i >= len(cfg.entries) {
+        return false
+    }
+    let source = cfg.entries[i].source
+    let line = cfg.entries[i].line
+    if source >= 0 && source < len(cfg.sources) {
+        std::append_bytes(out, &cfg.sources[source])
+    }
+    if line > 0 {
+        push(out, ':')
+        std::append_i64_decimal(out, line as i64)
+    }
+    return true
+}
+
+/// Append the origin of the setting `name` to `out`, as `entry_origin`.
+/// Returns whether the setting is present.
+pub fn origin(cfg: &Config, name: &str, out: &mut bytes) -> bool {
+    return entry_origin(cfg, lookup(cfg, name), out)
+}
+
+/// Whether the setting `name` was given as a bare key without a value.
+pub fn is_flag(cfg: &Config, name: &str) -> bool {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return false
+    }
+    return cfg.entries[i].flag
+}
+
+/// The distinct section names, in order of first appearance. The empty name
+/// stands for settings outside any section.
+pub fn sections(cfg: &Config) -> [bytes] {
+    var out: [bytes] = seq_new()
+    var seen: Map<i32> = std::map_new()
+    for i in 0..len(cfg.entries) {
+        let e = &cfg.entries[i]
+        if !std::map_contains(&seen, &e.section) {
+            let put = std::map_put(&mut seen, &e.section, 1)
+            push(out, std::clone_bytes(&e.section))
+        }
+    }
+    return out
+}
+
+/// The keys of the entries whose section is exactly `section`, in order.
+pub fn keys(cfg: &Config, section: &str) -> [bytes] {
+    var out: [bytes] = seq_new()
+    for i in 0..len(cfg.entries) {
+        let e = &cfg.entries[i]
+        if std::bytes_eq_str(&e.section, section) {
+            push(out, std::clone_bytes(&e.key))
+        }
+    }
+    return out
+}
+
+/// Lay `top` over `base`: every setting of `top` is set in `base` with its
+/// value and origin. A name `base` already has keeps its place; new names are
+/// appended in `top`'s order.
+pub fn merge(base: &mut Config, top: &Config) {
+    for i in 0..len(top.entries) {
+        let e = &top.entries[i]
+        var source = -1
+        if e.source >= 0 && e.source < len(top.sources) {
+            source = add_source(base, &top.sources[e.source])
+        }
+        let at = set_entry(base, &e.section, &e.key, &e.value, source, e.line, e.flag, &e.was)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing values
+// ---------------------------------------------------------------------------
+
+/// The smallest `i64`, for "no lower bound".
+pub fn i64_min() -> i64 {
+    let max: i64 = 9223372036854775807
+    return 0 - max - 1
+}
+
+/// The largest `i64`, for "no upper bound".
+pub fn i64_max() -> i64 {
+    return 9223372036854775807
+}
+
+/// Read a boolean: `true`, `yes`, `on`, `1` or `false`, `no`, `off`, `0`,
+/// ignoring ASCII case and surrounding whitespace.
+pub fn parse_bool(value: &[u8]) -> Option<bool> {
+    let s = skip_space(value, 0)
+    let e = trim_end(value, s)
+    let v = value[s:e]
+    if eq_ignore_case_str(v, "true") || eq_ignore_case_str(v, "yes") || eq_ignore_case_str(v, "on") || eq_ignore_case_str(v, "1") {
+        return Option::Some(true)
+    }
+    if eq_ignore_case_str(v, "false") || eq_ignore_case_str(v, "no") || eq_ignore_case_str(v, "off") || eq_ignore_case_str(v, "0") {
+        return Option::Some(false)
+    }
+    return Option::None
+}
+
+/// Read an integer: an optional `+` or `-`, then decimal digits or `0x` and
+/// hexadecimal digits. Surrounding whitespace is ignored. `None` for anything
+/// else and for a value outside the `i64` range.
+pub fn parse_i64(value: &[u8]) -> Option<i64> {
+    var i = skip_space(value, 0)
+    let e = trim_end(value, i)
+    var negative = false
+    if i < e && (value[i] == '+' || value[i] == '-') {
+        negative = value[i] == '-'
+        i += 1
+    }
+    var base: i64 = 10
+    if i + 1 < e && value[i] == '0' && (value[i + 1] == 'x' || value[i + 1] == 'X') {
+        base = 16
+        i += 2
+    }
+    if i >= e {
+        return Option::None
+    }
+    let min = i64_min()
+    // Accumulate downwards so that the minimum is reachable.
+    var acc: i64 = 0
+    while i < e {
+        var d = hex_value(value[i])
+        if d < 0 || (d as i64) >= base {
+            return Option::None
+        }
+        if acc < min / base {
+            return Option::None
+        }
+        acc = acc * base
+        if acc < min + (d as i64) {
+            return Option::None
+        }
+        acc = acc - (d as i64)
+        i += 1
+    }
+    if negative {
+        return Option::Some(acc)
+    }
+    if acc == min {
+        return Option::None
+    }
+    return Option::Some(0 - acc)
+}
+
+/// Read a finite decimal number (`3`, `-0.5`, `1e9`), ignoring surrounding
+/// whitespace. `None` for anything else, `inf` and `nan` included.
+pub fn parse_f64(value: &[u8]) -> Option<f64> {
+    let s = skip_space(value, 0)
+    let e = trim_end(value, s)
+    return std::parse_f64(value[s:e])
+}
+
+// `whole + frac / 10^9`, times `unit`, rounded half up; -1 on overflow.
+// `frac` is below 10^9 and `unit` is at most 2^60.
+fn scale(whole: i64, frac: i64, unit: i64) -> i64 {
+    let max = i64_max()
+    if whole != 0 && unit > max / whole {
+        return -1
+    }
+    let a = whole * unit
+    let billion: i64 = 1000000000
+    let q = unit / billion
+    let r = unit % billion
+    let b = frac * q + (frac * r + 500000000) / billion
+    if a > max - b {
+        return -1
+    }
+    return a + b
+}
+
+// Read `digits[.digits]` at `*pos`, leaving the whole part in `*whole` and
+// the fraction, scaled to nine digits, in `*frac`. False when there is no
+// digit or the whole part overflows.
+fn read_decimal(v: &[u8], pos: &mut i32, whole: &mut i64, frac: &mut i64) -> bool {
+    var i = *pos
+    var w: i64 = 0
+    var digits = 0
+    let max = i64_max()
+    while i < len(v) && is_digit(v[i]) {
+        let d = ((v[i] as i32) - 48) as i64
+        if w > (max - d) / 10 {
+            return false
+        }
+        w = w * 10 + d
+        digits += 1
+        i += 1
+    }
+    var f: i64 = 0
+    var fdigits = 0
+    if i < len(v) && v[i] == '.' {
+        i += 1
+        while i < len(v) && is_digit(v[i]) {
+            if fdigits < 9 {
+                f = f * 10 + (((v[i] as i32) - 48) as i64)
+            }
+            fdigits += 1
+            digits += 1
+            i += 1
+        }
+        if fdigits == 0 {
+            return false
+        }
+    }
+    if digits == 0 {
+        return false
+    }
+    while fdigits < 9 {
+        f = f * 10
+        fdigits += 1
+    }
+    *pos = i
+    *whole = w
+    *frac = f
+    return true
+}
+
+/// Read a duration in milliseconds: one or more `NUMBER UNIT` parts such as
+/// `250ms`, `30s`, `5m`, `1h30m` or `1.5h`, with the units `ms`, `s`, `m`,
+/// `h`, `d` (24 h) and `w` (7 d) in either case. Spaces may separate the
+/// parts. A fraction is rounded to the nearest millisecond. A bare `0` is
+/// accepted; any other number needs a unit. `None` for anything else, a
+/// negative duration, or a total above the `i64` range.
+pub fn parse_duration_ms(value: &[u8]) -> Option<i64> {
+    let s = skip_space(value, 0)
+    let e = trim_end(value, s)
+    let v = value[s:e]
+    if len(v) == 0 {
+        return Option::None
+    }
+    var total: i64 = 0
+    var i = 0
+    var parts = 0
+    let max = i64_max()
+    while i < len(v) {
+        var whole: i64 = 0
+        var frac: i64 = 0
+        if !read_decimal(v, &mut i, &mut whole, &mut frac) {
+            return Option::None
+        }
+        while i < len(v) && is_blank(v[i]) {
+            i += 1
+        }
+        var u = i
+        while u < len(v) && is_alpha(v[u]) {
+            u += 1
+        }
+        let unit = v[i:u]
+        var ms: i64 = 0
+        if eq_ignore_case_str(unit, "ms") {
+            ms = 1
+        } else if eq_ignore_case_str(unit, "s") {
+            ms = 1000
+        } else if eq_ignore_case_str(unit, "m") {
+            ms = 60000
+        } else if eq_ignore_case_str(unit, "h") {
+            ms = 3600000
+        } else if eq_ignore_case_str(unit, "d") {
+            ms = 86400000
+        } else if eq_ignore_case_str(unit, "w") {
+            ms = 604800000
+        } else if u == i && parts == 0 && i == len(v) && whole == 0 && frac == 0 {
+            return Option::Some(0)
+        } else {
+            return Option::None
+        }
+        let part = scale(whole, frac, ms)
+        if part < 0 || total > max - part {
+            return Option::None
+        }
+        total += part
+        parts += 1
+        i = u
+        while i < len(v) && is_blank(v[i]) {
+            i += 1
+        }
+    }
+    return Option::Some(total)
+}
+
+/// Read a size in bytes: a number, optional spaces and an optional unit, in
+/// either case. `k`, `m`, `g`, `t`, `p`, `e` alone or with `i`/`iB` are
+/// powers of 1024 (`64k`, `10MiB`, `1.5G`); with `B` alone they are powers of
+/// 1000 (`10MB` is 10 000 000). No unit, or `b`, is bytes. A fraction is
+/// rounded to the nearest byte. `None` for anything else, a negative size, or
+/// a result above the `i64` range.
+pub fn parse_size_bytes(value: &[u8]) -> Option<i64> {
+    let s = skip_space(value, 0)
+    let e = trim_end(value, s)
+    let v = value[s:e]
+    var i = 0
+    var whole: i64 = 0
+    var frac: i64 = 0
+    if !read_decimal(v, &mut i, &mut whole, &mut frac) {
+        return Option::None
+    }
+    while i < len(v) && is_blank(v[i]) {
+        i += 1
+    }
+    let unit = v[i:]
+    var power = 0
+    var binary = true
+    if len(unit) == 0 || eq_ignore_case_str(unit, "b") {
+        power = 0
+    } else {
+        let c = std::ascii_lower(unit[0])
+        if c == 'k' {
+            power = 1
+        } else if c == 'm' {
+            power = 2
+        } else if c == 'g' {
+            power = 3
+        } else if c == 't' {
+            power = 4
+        } else if c == 'p' {
+            power = 5
+        } else if c == 'e' {
+            power = 6
+        } else {
+            return Option::None
+        }
+        let rest = unit[1:]
+        if len(rest) == 0 || eq_ignore_case_str(rest, "i") || eq_ignore_case_str(rest, "ib") {
+            binary = true
+        } else if eq_ignore_case_str(rest, "b") {
+            binary = false
+        } else {
+            return Option::None
+        }
+    }
+    var factor: i64 = 1
+    for p in 0..power {
+        if binary {
+            factor = factor * 1024
+        } else {
+            factor = factor * 1000
+        }
+    }
+    let total = scale(whole, frac, factor)
+    if total < 0 {
+        return Option::None
+    }
+    return Option::Some(total)
+}
+
+/// Split a comma-separated list, appending the items to `out`.
+///
+/// Items are trimmed. An item in double quotes keeps commas and spaces, with
+/// `\"` and `\\` as escapes; an item in single quotes is taken literally. An
+/// empty or blank value is no items, `a,,b` has an empty middle item, and one
+/// trailing comma is ignored. False (with `out` holding the items read so
+/// far) when a quote is not closed or text follows a closing quote.
+pub fn parse_list(value: &[u8], out: &mut [bytes]) -> bool {
+    var i = skip_space(value, 0)
+    let e = trim_end(value, i)
+    if i >= e {
+        return true
+    }
+    while true {
+        while i < e && (is_space(value[i]) || value[i] == '\n') {
+            i += 1
+        }
+        if i >= e {
+            // Only reached after a trailing comma.
+            return true
+        }
+        var item: bytes = seq_new()
+        if value[i] == '"' {
+            i += 1
+            var closed = false
+            while i < e {
+                let c = value[i]
+                if c == '\\' && i + 1 < e && (value[i + 1] == '"' || value[i + 1] == '\\') {
+                    push(item, value[i + 1])
+                    i += 2
+                } else if c == '"' {
+                    closed = true
+                    i += 1
+                    break
+                } else {
+                    push(item, c)
+                    i += 1
+                }
+            }
+            if !closed {
+                return false
+            }
+            while i < e && (is_space(value[i]) || value[i] == '\n') {
+                i += 1
+            }
+            if i < e && value[i] != ',' {
+                return false
+            }
+        } else if value[i] == '\'' {
+            let close = find_byte(value[0:e], '\'', i + 1)
+            if close < 0 {
+                return false
+            }
+            std::append_bytes(&mut item, value[i + 1:close])
+            i = close + 1
+            while i < e && (is_space(value[i]) || value[i] == '\n') {
+                i += 1
+            }
+            if i < e && value[i] != ',' {
+                return false
+            }
+        } else {
+            var stop = find_byte(value[0:e], ',', i)
+            if stop < 0 {
+                stop = e
+            }
+            var last = stop
+            while last > i && (is_space(value[last - 1]) || value[last - 1] == '\n') {
+                last -= 1
+            }
+            std::append_bytes(&mut item, value[i:last])
+            i = stop
+        }
+        push(out, item)
+        if i >= e {
+            return true
+        }
+        // value[i] is a comma.
+        i += 1
+    }
+    return true
+}
+
+/// Append `item` to the list text in `out`, so that `parse_list` gives it
+/// back: a comma first when `out` is not empty, and double quotes around an
+/// item that is empty, has a comma, a quote, a newline or outer whitespace.
+pub fn append_list_item(out: &mut bytes, item: &[u8]) {
+    if len(out) > 0 {
+        push(out, ',')
+    }
+    var quote = len(item) == 0
+    for c in item {
+        if c == ',' || c == '"' || c == '\'' || c == '\\' || c == '\n' {
+            quote = true
+        }
+    }
+    if !quote && (is_space(item[0]) || is_space(item[len(item) - 1])) {
+        quote = true
+    }
+    if !quote {
+        std::append_bytes(out, item)
+        return
+    }
+    push(out, '"')
+    for c in item {
+        if c == '"' || c == '\\' {
+            push(out, '\\')
+        }
+        push(out, c)
+    }
+    push(out, '"')
+}
+
+// ---------------------------------------------------------------------------
+// Typed access
+// ---------------------------------------------------------------------------
+
+fn missing(name: &str) -> Error {
+    let n = std::bytes_from_str(name)
+    let empty: bytes = seq_new()
+    return err_full(ErrorKind::Missing, &empty, 0, &n, &empty)
+}
+
+// An error about entry `i`'s value, carrying its name, value and origin.
+fn bad_value(cfg: &Config, i: i32, kind: ErrorKind) -> Error {
+    let e = &cfg.entries[i]
+    var name: bytes = seq_new()
+    append_name(&mut name, &e.section, &e.key)
+    var source: bytes = seq_new()
+    if e.source >= 0 && e.source < len(cfg.sources) {
+        std::append_bytes(&mut source, &cfg.sources[e.source])
+    }
+    return err_full(kind, &source, e.line, &name, &e.value)
+}
+
+/// The value of `name` as bytes; `Err` with kind `Missing` when it is absent.
+pub fn get_str(cfg: &Config, name: &str) -> Result<bytes, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    let e = &cfg.entries[i]
+    return Result::Ok(std::clone_bytes(&e.value))
+}
+
+/// The value of `name` as bytes, or `None` when it is absent.
+pub fn get_str_opt(cfg: &Config, name: &str) -> Option<bytes> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Option::None
+    }
+    let e = &cfg.entries[i]
+    return Option::Some(std::clone_bytes(&e.value))
+}
+
+/// The value of `name` as bytes, or `fallback` when it is absent.
+pub fn get_str_or(cfg: &Config, name: &str, fallback: &str) -> bytes {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return std::bytes_from_str(fallback)
+    }
+    let e = &cfg.entries[i]
+    return std::clone_bytes(&e.value)
+}
+
+// The text of a range for a message: `1 to 65535`, `at least 1`, `at most
+// 9`, each number followed by ` UNIT` when `unit` is not empty.
+fn range_hint(low: i64, high: i64, unit: &str) -> bytes {
+    var out: bytes = seq_new()
+    if low != i64_min() && high != i64_max() {
+        std::append_i64_decimal(&mut out, low)
+        std::append_str(&mut out, " to ")
+    } else if low != i64_min() {
+        std::append_str(&mut out, "at least ")
+        std::append_i64_decimal(&mut out, low)
+        if len(unit) > 0 {
+            push(out, ' ')
+            std::append_str(&mut out, unit)
+        }
+        return out
+    } else {
+        std::append_str(&mut out, "at most ")
+    }
+    std::append_i64_decimal(&mut out, high)
+    if len(unit) > 0 {
+        push(out, ' ')
+        std::append_str(&mut out, unit)
+    }
+    return out
+}
+
+fn i64_at(cfg: &Config, i: i32, low: i64, high: i64) -> Result<i64, Error> {
+    let e = &cfg.entries[i]
+    match parse_i64(&e.value) {
+        Some(v) => {
+            if v < low || v > high {
+                var err = bad_value(cfg, i, ErrorKind::OutOfRange)
+                err.hint = range_hint(low, high, "")
+                return Result::Err(err)
+            }
+            return Result::Ok(v)
+        }
+        None => {
+            return Result::Err(bad_value(cfg, i, ErrorKind::NotInteger))
+        }
+    }
+}
+
+/// The value of `name` as an integer from `low` to `high` inclusive (see
+/// `parse_i64` for the syntax). `Err` when it is absent (`Missing`), not an
+/// integer (`NotInteger`) or outside the range (`OutOfRange`).
+pub fn get_i64(cfg: &Config, name: &str, low: i64, high: i64) -> Result<i64, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return i64_at(cfg, i, low, high)
+}
+
+/// `get_i64`, but an absent setting is `Ok(None)`.
+pub fn get_i64_opt(cfg: &Config, name: &str, low: i64, high: i64) -> Result<Option<i64>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = i64_at(cfg, i, low, high)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The value of `name` as an integer, or `fallback` when it is absent or not
+/// an integer.
+pub fn get_i64_or(cfg: &Config, name: &str, fallback: i64) -> i64 {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return fallback
+    }
+    let e = &cfg.entries[i]
+    match parse_i64(&e.value) {
+        Some(v) => { return v }
+        None => { return fallback }
+    }
+}
+
+fn f64_at(cfg: &Config, i: i32) -> Result<f64, Error> {
+    let e = &cfg.entries[i]
+    match parse_f64(&e.value) {
+        Some(v) => { return Result::Ok(v) }
+        None => { return Result::Err(bad_value(cfg, i, ErrorKind::NotNumber)) }
+    }
+}
+
+/// The value of `name` as a number (see `parse_f64`). `Err` when it is
+/// absent (`Missing`) or not a number (`NotNumber`).
+pub fn get_f64(cfg: &Config, name: &str) -> Result<f64, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return f64_at(cfg, i)
+}
+
+/// `get_f64`, but an absent setting is `Ok(None)`.
+pub fn get_f64_opt(cfg: &Config, name: &str) -> Result<Option<f64>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = f64_at(cfg, i)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The value of `name` as a number, or `fallback` when it is absent or not a
+/// number.
+pub fn get_f64_or(cfg: &Config, name: &str, fallback: f64) -> f64 {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return fallback
+    }
+    let e = &cfg.entries[i]
+    match parse_f64(&e.value) {
+        Some(v) => { return v }
+        None => { return fallback }
+    }
+}
+
+fn bool_at(cfg: &Config, i: i32) -> Result<bool, Error> {
+    let e = &cfg.entries[i]
+    if e.flag {
+        return Result::Ok(true)
+    }
+    match parse_bool(&e.value) {
+        Some(v) => { return Result::Ok(v) }
+        None => { return Result::Err(bad_value(cfg, i, ErrorKind::NotBool)) }
+    }
+}
+
+/// The value of `name` as a boolean (see `parse_bool` for the words). A key
+/// given without a value (a flag) is `true`. `Err` when it is absent
+/// (`Missing`) or not a boolean word (`NotBool`).
+pub fn get_bool(cfg: &Config, name: &str) -> Result<bool, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return bool_at(cfg, i)
+}
+
+/// `get_bool`, but an absent setting is `Ok(None)`.
+pub fn get_bool_opt(cfg: &Config, name: &str) -> Result<Option<bool>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = bool_at(cfg, i)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The value of `name` as a boolean, or `fallback` when it is absent or not a
+/// boolean word.
+pub fn get_bool_or(cfg: &Config, name: &str, fallback: bool) -> bool {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return fallback
+    }
+    match bool_at(cfg, i) {
+        Ok(v) => { return v }
+        Err(e) => { return fallback }
+    }
+}
+
+fn duration_at(cfg: &Config, i: i32) -> Result<i64, Error> {
+    let e = &cfg.entries[i]
+    match parse_duration_ms(&e.value) {
+        Some(v) => { return Result::Ok(v) }
+        None => { return Result::Err(bad_value(cfg, i, ErrorKind::NotDuration)) }
+    }
+}
+
+/// The value of `name` as a duration in milliseconds (see
+/// `parse_duration_ms`). `Err` when it is absent (`Missing`) or not a
+/// duration (`NotDuration`).
+pub fn get_duration_ms(cfg: &Config, name: &str) -> Result<i64, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return duration_at(cfg, i)
+}
+
+/// `get_duration_ms`, but an absent setting is `Ok(None)`.
+pub fn get_duration_ms_opt(cfg: &Config, name: &str) -> Result<Option<i64>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = duration_at(cfg, i)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The value of `name` as a duration in milliseconds, or `fallback` when it
+/// is absent or not a duration.
+pub fn get_duration_ms_or(cfg: &Config, name: &str, fallback: i64) -> i64 {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return fallback
+    }
+    let e = &cfg.entries[i]
+    match parse_duration_ms(&e.value) {
+        Some(v) => { return v }
+        None => { return fallback }
+    }
+}
+
+fn size_at(cfg: &Config, i: i32) -> Result<i64, Error> {
+    let e = &cfg.entries[i]
+    match parse_size_bytes(&e.value) {
+        Some(v) => { return Result::Ok(v) }
+        None => { return Result::Err(bad_value(cfg, i, ErrorKind::NotSize)) }
+    }
+}
+
+/// The value of `name` as a size in bytes (see `parse_size_bytes`). `Err`
+/// when it is absent (`Missing`) or not a size (`NotSize`).
+pub fn get_size_bytes(cfg: &Config, name: &str) -> Result<i64, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return size_at(cfg, i)
+}
+
+/// `get_size_bytes`, but an absent setting is `Ok(None)`.
+pub fn get_size_bytes_opt(cfg: &Config, name: &str) -> Result<Option<i64>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = size_at(cfg, i)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The value of `name` as a size in bytes, or `fallback` when it is absent or
+/// not a size.
+pub fn get_size_bytes_or(cfg: &Config, name: &str, fallback: i64) -> i64 {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return fallback
+    }
+    let e = &cfg.entries[i]
+    match parse_size_bytes(&e.value) {
+        Some(v) => { return v }
+        None => { return fallback }
+    }
+}
+
+fn list_at(cfg: &Config, i: i32) -> Result<[bytes], Error> {
+    var items: [bytes] = seq_new()
+    var ok = false
+    {
+        let e = &cfg.entries[i]
+        ok = parse_list(&e.value, &mut items)
+    }
+    if !ok {
+        return Result::Err(bad_value(cfg, i, ErrorKind::NotList))
+    }
+    return Result::Ok(items)
+}
+
+/// The value of `name` as a list (see `parse_list`). `Err` when it is absent
+/// (`Missing`) or malformed (`NotList`).
+pub fn get_list(cfg: &Config, name: &str) -> Result<[bytes], Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return list_at(cfg, i)
+}
+
+/// `get_list`, but an absent setting is `Ok(None)`.
+pub fn get_list_opt(cfg: &Config, name: &str) -> Result<Option<[bytes]>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = list_at(cfg, i)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The value of `name` as a list, or the list written in `fallback` when it
+/// is absent or malformed.
+pub fn get_list_or(cfg: &Config, name: &str, fallback: &str) -> [bytes] {
+    let i = lookup(cfg, name)
+    if i >= 0 {
+        match list_at(cfg, i) {
+            Ok(v) => { return v }
+            Err(e) => { }
+        }
+    }
+    var items: [bytes] = seq_new()
+    let f = std::bytes_from_str(fallback)
+    let ok = parse_list(&f, &mut items)
+    return items
+}
+
+fn words_hint(allowed: &[bytes]) -> bytes {
+    var out: bytes = seq_new()
+    for k in 0..len(allowed) {
+        if k > 0 {
+            std::append_str(&mut out, ", ")
+        }
+        let word = &allowed[k]
+        std::append_bytes(&mut out, word)
+    }
+    return out
+}
+
+fn split_words(allowed: &str) -> [bytes] {
+    var items: [bytes] = seq_new()
+    let w = std::bytes_from_str(allowed)
+    let ok = parse_list(&w, &mut items)
+    return items
+}
+
+fn enum_index(value: &[u8], allowed: &[bytes]) -> i32 {
+    let s = skip_space(value, 0)
+    let e = trim_end(value, s)
+    for k in 0..len(allowed) {
+        let word = &allowed[k]
+        if std::bytes_eq_ignore_ascii_case(value[s:e], word) {
+            return k
+        }
+    }
+    return -1
+}
+
+fn enum_at(cfg: &Config, i: i32, allowed: &str) -> Result<i32, Error> {
+    let words = split_words(allowed)
+    var k = -1
+    {
+        let e = &cfg.entries[i]
+        k = enum_index(&e.value, &words)
+    }
+    if k < 0 {
+        var err = bad_value(cfg, i, ErrorKind::NotAllowed)
+        err.hint = words_hint(&words)
+        return Result::Err(err)
+    }
+    return Result::Ok(k)
+}
+
+/// The position in `allowed` of the value of `name`. `allowed` is a
+/// comma-separated list of words (`"debug, info, warn"`, read as
+/// `parse_list` reads it); the value matches a word ignoring ASCII case and
+/// surrounding whitespace. `Err` when it is absent (`Missing`) or not in the
+/// list (`NotAllowed`, with the words as `hint`).
+pub fn get_enum(cfg: &Config, name: &str, allowed: &str) -> Result<i32, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Err(missing(name))
+    }
+    return enum_at(cfg, i, allowed)
+}
+
+/// `get_enum`, but an absent setting is `Ok(None)`.
+pub fn get_enum_opt(cfg: &Config, name: &str, allowed: &str) -> Result<Option<i32>, Error> {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return Result::Ok(Option::None)
+    }
+    let v = enum_at(cfg, i, allowed)?
+    return Result::Ok(Option::Some(v))
+}
+
+/// The position in `allowed` of the value of `name`, or `fallback` when it
+/// is absent or not in the list.
+pub fn get_enum_or(cfg: &Config, name: &str, allowed: &str, fallback: i32) -> i32 {
+    let i = lookup(cfg, name)
+    if i < 0 {
+        return fallback
+    }
+    let words = split_words(allowed)
+    let e = &cfg.entries[i]
+    let k = enum_index(&e.value, &words)
+    if k < 0 {
+        return fallback
+    }
+    return k
+}
+
+/// Whether `e` is a warning rather than an error: only `Deprecated` is.
+pub fn is_warning(e: &Error) -> bool {
+    match e.kind {
+        Deprecated => { return true }
+        _ => { return false }
+    }
+}
+
+/// Append a one-line description of `e` to `out`, without a newline, as
+/// `SOURCE:LINE: NAME: what is wrong`, leaving out the parts `e` lacks:
+/// `app.ini:12: server.port: "80x" is not an integer`. Names and values that
+/// are not printable UTF-8 are shown quoted with `\xHH` escapes, and a value
+/// is cut after 80 bytes.
+pub fn render_error(e: &Error, out: &mut bytes) {
+    if len(e.source) > 0 {
+        append_plain(out, &e.source)
+        if e.line > 0 {
+            match e.kind {
+                Io => { }
+                _ => {
+                    push(out, ':')
+                    std::append_i64_decimal(out, e.line as i64)
+                }
+            }
+        }
+        std::append_str(out, ": ")
+    }
+    if is_warning(e) {
+        std::append_str(out, "warning: ")
+    }
+    var with_name = false
+    var with_value = false
+    var text = ""
+    var hint_text = ""
+    match e.kind {
+        Io => { text = "cannot read the file" }
+        TooLarge => { text = "the input is too large" }
+        BadSection => { text = "malformed section header" }
+        EmptyKey => { text = "missing key before the separator" }
+        MissingSeparator => { text = "expected key = value" }
+        NoSection => { text = "key before the first section" }
+        DuplicateKey => {
+            text = "duplicate key"
+            with_name = true
+        }
+        UnterminatedQuote => { text = "unterminated quoted value" }
+        BadEscape => { text = "unknown escape sequence" }
+        TrailingText => { text = "unexpected text after the closing quote" }
+        BadKey => {
+            text = "invalid variable name"
+            with_value = true
+        }
+        BadSubstitution => { text = "malformed ${...} substitution" }
+        UndefinedVariable => {
+            text = "undefined variable"
+            with_name = true
+        }
+        TooDeep => { text = "substitutions nested too deeply" }
+        BadOverride => {
+            text = "expected NAME=VALUE"
+            with_value = true
+        }
+        Missing => {
+            text = "required setting is missing"
+            with_name = true
+        }
+        NotInteger => {
+            text = "is not an integer"
+            with_name = true
+            with_value = true
+        }
+        NotNumber => {
+            text = "is not a number"
+            with_name = true
+            with_value = true
+        }
+        NotBool => {
+            text = "is not a boolean (true/false, yes/no, on/off, 1/0)"
+            with_name = true
+            with_value = true
+        }
+        NotDuration => {
+            text = "is not a duration (such as 250ms, 30s, 1h30m)"
+            with_name = true
+            with_value = true
+        }
+        NotSize => {
+            text = "is not a size (such as 512, 64k, 10MiB)"
+            with_name = true
+            with_value = true
+        }
+        NotList => {
+            text = "is not a well-formed list"
+            with_name = true
+            with_value = true
+        }
+        NotAllowed => {
+            text = "is not an allowed value"
+            hint_text = " (expected one of: "
+            with_name = true
+            with_value = true
+        }
+        OutOfRange => {
+            text = "is out of range"
+            hint_text = " (expected "
+            with_name = true
+            with_value = true
+        }
+        BadUnicode => { text = "malformed \\uXXXX escape" }
+        Unknown => {
+            text = "unknown setting"
+            hint_text = " (did you mean "
+            with_name = true
+        }
+        Deprecated => {
+            text = "is a deprecated name"
+            hint_text = "; use "
+            with_name = true
+        }
+    }
+    if with_name && len(e.name) > 0 {
+        append_plain(out, &e.name)
+        std::append_str(out, ": ")
+    }
+    if with_value {
+        match e.kind {
+            BadKey => {
+                std::append_str(out, &text)
+                push(out, ' ')
+                append_quoted(out, &e.value)
+            }
+            BadOverride => {
+                std::append_str(out, &text)
+                std::append_str(out, ", found ")
+                append_quoted(out, &e.value)
+            }
+            _ => {
+                append_quoted(out, &e.value)
+                push(out, ' ')
+                std::append_str(out, &text)
+            }
+        }
+    } else {
+        std::append_str(out, &text)
+    }
+    if len(e.hint) > 0 && len(hint_text) > 0 {
+        std::append_str(out, &hint_text)
+        append_text(out, &e.hint)
+        match e.kind {
+            Unknown => { std::append_str(out, "?)") }
+            Deprecated => { }
+            _ => { push(out, ')') }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INI
+// ---------------------------------------------------------------------------
+
+/// What an INI reader does with a key that appears twice in one file.
+pub enum Duplicates {
+    /// The later value replaces the earlier one.
+    LastWins,
+    /// The first value is kept.
+    FirstWins,
+    /// `Err` with kind `DuplicateKey` at the second occurrence.
+    Error,
+    /// The values of a key that appears more than once are collected into
+    /// one list value, in order, each as one item of the form `parse_list`
+    /// reads (`get_list` gives them back). A key that appears once keeps its
+    /// value as written.
+    Collect,
+}
+
+/// How an INI reader treats quotation marks in values.
+pub enum Quotes {
+    /// Quotes are ordinary characters.
+    Off,
+    /// A value that is one double-quoted string, `"..."`, loses its quotes
+    /// and has `\n`, `\t`, `\r`, `\\` and `\"` decoded; another escape is
+    /// `BadEscape`. A value that merely contains quotes is left as it is.
+    Whole,
+    /// As `git config`: quotes may open and close anywhere in the value,
+    /// `\n`, `\t`, `\b`, `\\` and `\"` are decoded in and out of quotes, a
+    /// backslash at the end of a line continues the value, and an open quote
+    /// at the end of a line is `UnterminatedQuote`.
+    Git,
+}
+
+/// The INI dialect. Start from `ini_options()` and change fields.
+///
+///   - `colon`: `key: value` as well as `key = value`.
+///   - `hash_comments`, `semicolon_comments`: which characters start a
+///     comment line.
+///   - `inline_comments`: a comment may follow a value. With
+///     `inline_needs_space` the comment character must follow whitespace
+///     (`a = b ; note`); without it, it starts a comment anywhere (`a = b;c`
+///     is `b`). A whole-quoted value (`Quotes::Whole`) or a quoted part
+///     (`Quotes::Git`) protects the character.
+///   - `quotes`: see `Quotes`. `single_quotes`: with `Quotes::Whole`, a
+///     value that is one `'...'` string with no quote inside loses its
+///     quotes and is taken literally.
+///   - `continuation`: a value line ending in a backslash continues on the
+///     next line, whose leading whitespace is dropped.
+///   - `multiline`: lines indented deeper than their key continue its value,
+///     joined with newlines, as Python's configparser reads them. With
+///     `multiline_blank_lines`, blank lines inside such a value are kept;
+///     without it a blank line ends the value.
+///   - `allow_no_value`: a line with a key and no separator is a flag.
+///   - `duplicates`: see `Duplicates`.
+///   - `global_keys`: keys may come before the first section (they have the
+///     empty section name). Otherwise that is `NoSection`.
+///   - `subsections`: `[name "sub"]` is the section `name.sub`, as in git.
+///   - `lower_keys`, `lower_sections`: store keys and section names in ASCII
+///     lower case (the quoted part of a subsection keeps its case).
+pub struct IniOptions {
+    colon: bool,
+    hash_comments: bool,
+    semicolon_comments: bool,
+    inline_comments: bool,
+    inline_needs_space: bool,
+    quotes: Quotes,
+    single_quotes: bool,
+    continuation: bool,
+    multiline: bool,
+    multiline_blank_lines: bool,
+    allow_no_value: bool,
+    duplicates: Duplicates,
+    global_keys: bool,
+    subsections: bool,
+    lower_keys: bool,
+    lower_sections: bool,
+}
+
+/// The default dialect: `=` and `:` separators, `;` and `#` comment lines,
+/// no inline comments, whole double-quoted values decoded, no continuation
+/// lines, no flags, the last duplicate wins, global keys allowed, names as
+/// written.
+pub fn ini_options() -> IniOptions {
+    return IniOptions {
+        colon: true,
+        hash_comments: true,
+        semicolon_comments: true,
+        inline_comments: false,
+        inline_needs_space: true,
+        quotes: Quotes::Whole,
+        single_quotes: false,
+        continuation: false,
+        multiline: false,
+        multiline_blank_lines: false,
+        allow_no_value: false,
+        duplicates: Duplicates::LastWins,
+        global_keys: true,
+        subsections: false,
+        lower_keys: false,
+        lower_sections: false,
+    }
+}
+
+/// The dialect of Python's `configparser.ConfigParser(interpolation=None,
+/// strict=False)`: no quoting, indented multi-line values with blank lines
+/// kept, lower-case keys, and no keys before the first section.
+pub fn ini_options_python() -> IniOptions {
+    var o = ini_options()
+    o.quotes = Quotes::Off
+    o.multiline = true
+    o.multiline_blank_lines = true
+    o.global_keys = false
+    o.lower_keys = true
+    return o
+}
+
+/// The dialect of `git config` files: `=` only, comments anywhere outside
+/// quotes, git's quoting and escapes, `[section "subsection"]`, keys without
+/// a value, lower-case keys and section names, and no keys before the first
+/// section.
+pub fn ini_options_git() -> IniOptions {
+    var o = ini_options()
+    o.colon = false
+    o.inline_comments = true
+    o.inline_needs_space = false
+    o.quotes = Quotes::Git
+    o.allow_no_value = true
+    o.global_keys = false
+    o.subsections = true
+    o.lower_keys = true
+    o.lower_sections = true
+    return o
+}
+
+/// What a line of an `IniFile` is.
+pub enum LineKind {
+    /// Empty or only whitespace.
+    Blank,
+    /// A comment line.
+    Comment,
+    /// A `[section]` header.
+    Section,
+    /// A key, with or without a value.
+    Key,
+    /// A further line of the value of the key line above it.
+    Continuation,
+}
+
+/// One line of an `IniFile`.
+///
+///   - `raw`: the line's exact bytes, line ending included.
+///   - `section`: the section the line is in (for a `Section` line, the one
+///     it opens), normalized as the options say.
+///   - `key`, `value`: for a `Key` line, the normalized key and the decoded
+///     value (all continuation lines included).
+///   - `line`: the 1-based line number when the file was parsed; 0 for a
+///     line added later.
+///   - `flag`: a `Key` line without a separator.
+///   - `key_end`, `value_start`, `value_end`: byte offsets in `raw` used to
+///     rewrite the value in place.
+pub struct IniLine {
+    kind: LineKind,
+    raw: bytes,
+    section: bytes,
+    key: bytes,
+    value: bytes,
+    line: i32,
+    flag: bool,
+    key_end: i32,
+    value_start: i32,
+    value_end: i32,
+}
+
+/// An INI file kept line by line, so that it can be changed and written back
+/// with its comments, blank lines, spacing and order intact.
+///
+///   - `lines`: every line, in order.
+///   - `options`: the dialect it was parsed with.
+///   - `name`: the source name, used for origins.
+///   - `crlf`: new lines are written with CRLF (set when the first line ends
+///     so).
+///   - `bom`: the input began with a UTF-8 byte order mark, which
+///     `ini_write` writes back.
+///   - `open_end`: the input ended inside a value that a final backslash
+///     continues; `ini_set` ends it before adding a line after it.
+pub struct IniFile {
+    lines: [IniLine],
+    options: IniOptions,
+    name: bytes,
+    crlf: bool,
+    bom: bool,
+    open_end: bool,
+}
+
+fn line_code(k: LineKind) -> i32 {
+    match k {
+        Blank => { return 0 }
+        Comment => { return 1 }
+        Section => { return 2 }
+        Key => { return 3 }
+        Continuation => { return 4 }
+    }
+}
+
+fn dup_code(d: Duplicates) -> i32 {
+    match d {
+        LastWins => { return 0 }
+        FirstWins => { return 1 }
+        Error => { return 2 }
+        Collect => { return 3 }
+    }
+}
+
+fn quote_code(q: Quotes) -> i32 {
+    match q {
+        Off => { return 0 }
+        Whole => { return 1 }
+        Git => { return 2 }
+    }
+}
+
+fn is_comment_char(o: &IniOptions, c: u8) -> bool {
+    return (c == ';' && o.semicolon_comments) || (c == '#' && o.hash_comments)
+}
+
+struct IniParser {
+    lines: [IniLine],
+    section: bytes,
+    have_section: bool,
+    // The index of the key line whose value is still open, or -1.
+    cur: i32,
+    // A backslash continuation is pending.
+    pending: bool,
+    // The open key has continuation lines.
+    multi: bool,
+    indent: i32,
+    // Git value state.
+    git_open: bool,
+    gval: bytes,
+    gquote: bool,
+    gcomment: bool,
+    gtrim: i32,
+    gend: i32,
+    seen: Map<i32>,
+    err_line: i32,
+    err_name: bytes,
+}
+
+fn push_line(p: &mut IniParser, kind: LineKind, raw: &[u8], lineno: i32) {
+    push(p.lines, IniLine {
+        kind: kind,
+        raw: std::clone_bytes(raw),
+        section: std::clone_bytes(&p.section),
+        key: seq_new(),
+        value: seq_new(),
+        line: lineno,
+        flag: false,
+        key_end: 0,
+        value_start: 0,
+        value_end: 0,
+    })
+}
+
+fn truncate(b: &mut bytes, n: i32) {
+    while len(b) > n {
+        match pop(b) {
+            Some(c) => { }
+            None => { }
+        }
+    }
+}
+
+// Decode a whole-quoted value in place, if it is one.
+fn unquote_whole(o: &IniOptions, v: &mut bytes) -> Result<bool, ErrorKind> {
+    let n = len(v)
+    if n < 2 {
+        return Result::Ok(false)
+    }
+    if v[0] == '"' {
+        var j = 1
+        while j < n {
+            if v[j] == '\\' {
+                j += 2
+            } else if v[j] == '"' {
+                break
+            } else {
+                j += 1
+            }
+        }
+        if j != n - 1 {
+            return Result::Ok(false)
+        }
+        var out: bytes = seq_new()
+        var i = 1
+        while i < n - 1 {
+            let c = v[i]
+            if c == '\\' {
+                let d = v[i + 1]
+                if d == 'n' {
+                    push(out, '\n')
+                } else if d == 't' {
+                    push(out, '\t')
+                } else if d == 'r' {
+                    push(out, '\r')
+                } else if d == '\\' || d == '"' {
+                    push(out, d)
+                } else {
+                    return Result::Err(ErrorKind::BadEscape)
+                }
+                i += 2
+            } else {
+                push(out, c)
+                i += 1
+            }
+        }
+        *v = out
+        return Result::Ok(true)
+    }
+    if o.single_quotes && v[0] == '\'' && v[n - 1] == '\'' {
+        if find_byte(v[0:n - 1], '\'', 1) >= 0 {
+            return Result::Ok(false)
+        }
+        let out = std::clone_bytes(v[1:n - 1])
+        *v = out
+        return Result::Ok(true)
+    }
+    return Result::Ok(false)
+}
+
+// Close the open key: finish its value.
+fn ini_close(p: &mut IniParser, o: &IniOptions) -> Result<bool, ErrorKind> {
+    if p.cur < 0 {
+        return Result::Ok(true)
+    }
+    let i = p.cur
+    p.cur = -1
+    p.pending = false
+    if p.multi {
+        let w = &mut p.lines[i]
+        w.value_end = -1
+    }
+    if o.multiline {
+        {
+            let w = &mut p.lines[i]
+            let e = trim_end(&w.value, 0)
+            truncate(&mut w.value, e)
+        }
+        // Blank lines at the end of the value are not part of it.
+        var j = len(p.lines) - 1
+        while j > i {
+            let code = line_code(p.lines[j].kind)
+            if code == 1 {
+                j -= 1
+                continue
+            }
+            if code != 4 {
+                break
+            }
+            var blank = true
+            {
+                let r = &p.lines[j]
+                blank = skip_space(&r.raw, 0) >= trim_end(&r.raw, 0)
+            }
+            if !blank {
+                break
+            }
+            p.lines[j].kind = LineKind::Blank
+            j -= 1
+        }
+    }
+    p.multi = false
+    if quote_code(o.quotes) == 1 {
+        p.err_line = p.lines[i].line
+        let w = &mut p.lines[i]
+        let changed = unquote_whole(o, &mut w.value)?
+    }
+    return Result::Ok(true)
+}
+
+// The end of the value text of `c` that starts at `vs`: inline comment and
+// trailing whitespace removed. `*cont` is set when the text ends in a
+// continuation backslash, which is left out too.
+fn value_piece(o: &IniOptions, c: &[u8], vs: i32, first: bool, cont: &mut bool) -> i32 {
+    var ve = trim_end(c, vs)
+    if o.inline_comments {
+        var from = vs
+        if first && quote_code(o.quotes) == 1 && vs < ve {
+            if c[vs] == '"' {
+                var j = vs + 1
+                while j < ve {
+                    if c[j] == '\\' {
+                        j += 2
+                    } else if c[j] == '"' {
+                        break
+                    } else {
+                        j += 1
+                    }
+                }
+                if j < ve {
+                    from = j + 1
+                }
+            } else if c[vs] == '\'' && o.single_quotes {
+                let j = find_byte(c[0:ve], '\'', vs + 1)
+                if j >= 0 {
+                    from = j + 1
+                }
+            }
+        }
+        var i = from
+        while i < ve {
+            if is_comment_char(o, c[i]) && (!o.inline_needs_space || i == 0 || is_space(c[i - 1])) {
+                ve = trim_end(c[0:i], vs)
+                break
+            }
+            i += 1
+        }
+    }
+    *cont = false
+    if o.continuation && ve > vs && c[ve - 1] == '\\' {
+        *cont = true
+        ve -= 1
+    }
+    return ve
+}
+
+// Feed the bytes of `c` from `from` to git's value reader. Ok(true) when the
+// value ended with the line, Ok(false) when it continues on the next one.
+fn git_value(p: &mut IniParser, o: &IniOptions, c: &[u8], from: i32) -> Result<bool, ErrorKind> {
+    var i = from
+    while i < len(c) {
+        let ch = c[i]
+        if p.gcomment {
+            break
+        }
+        if (is_space(ch) || ch == '\n') && !p.gquote {
+            if p.gtrim == 0 {
+                p.gtrim = len(p.gval)
+            }
+            if len(p.gval) > 0 {
+                push(p.gval, ch)
+            }
+            i += 1
+            continue
+        }
+        if !p.gquote && o.inline_comments && is_comment_char(o, ch) {
+            p.gcomment = true
+            continue
+        }
+        p.gtrim = 0
+        if ch == '\\' {
+            if i + 1 >= len(c) {
+                return Result::Ok(false)
+            }
+            let d = c[i + 1]
+            if d == 't' {
+                push(p.gval, '\t')
+            } else if d == 'b' {
+                push(p.gval, 8)
+            } else if d == 'n' {
+                push(p.gval, '\n')
+            } else if d == '\\' || d == '"' {
+                push(p.gval, d)
+            } else {
+                return Result::Err(ErrorKind::BadEscape)
+            }
+            i += 2
+            p.gend = i
+            continue
+        }
+        if ch == '"' {
+            p.gquote = !p.gquote
+            i += 1
+            p.gend = i
+            continue
+        }
+        push(p.gval, ch)
+        i += 1
+        p.gend = i
+    }
+    if p.gquote {
+        return Result::Err(ErrorKind::UnterminatedQuote)
+    }
+    if p.gtrim != 0 {
+        let n = p.gtrim
+        truncate(&mut p.gval, n)
+    }
+    return Result::Ok(true)
+}
+
+// Store the finished git value in the open key line and close it.
+fn git_finish(p: &mut IniParser) {
+    let i = p.cur
+    p.git_open = false
+    p.cur = -1
+    if i < 0 {
+        return
+    }
+    let v = std::clone_bytes(&p.gval)
+    let multi = p.multi
+    let gend = p.gend
+    p.multi = false
+    let w = &mut p.lines[i]
+    w.value = v
+    if multi {
+        w.value_end = -1
+    } else if gend > w.value_start {
+        w.value_end = gend
+    } else {
+        w.value_end = w.value_start
+    }
+}
+
+// Read a section header in `c`, which has `[` at `s`. The normalized name is
+// left in `p.section`.
+fn ini_section(p: &mut IniParser, o: &IniOptions, c: &[u8], s: i32) -> Result<bool, ErrorKind> {
+    var name: bytes = seq_new()
+    var close = -1
+    var quoted = false
+    if o.subsections {
+        var i = skip_space(c, s + 1)
+        let start = i
+        while i < len(c) && !is_space(c[i]) && c[i] != ']' && c[i] != '"' {
+            i += 1
+        }
+        let head_end = i
+        i = skip_space(c, i)
+        if i < len(c) && c[i] == '"' && head_end > start {
+            quoted = true
+            if o.lower_sections {
+                append_lower(&mut name, c[start:head_end])
+            } else {
+                std::append_bytes(&mut name, c[start:head_end])
+            }
+            push(name, '.')
+            i += 1
+            var closed = false
+            while i < len(c) {
+                if c[i] == '\\' && i + 1 < len(c) {
+                    push(name, c[i + 1])
+                    i += 2
+                } else if c[i] == '"' {
+                    closed = true
+                    i += 1
+                    break
+                } else {
+                    push(name, c[i])
+                    i += 1
+                }
+            }
+            if !closed {
+                return Result::Err(ErrorKind::BadSection)
+            }
+            i = skip_space(c, i)
+            if i >= len(c) || c[i] != ']' {
+                return Result::Err(ErrorKind::BadSection)
+            }
+            close = i
+        }
+    }
+    if !quoted {
+        close = find_byte(c, ']', s + 1)
+        if close < 0 {
+            return Result::Err(ErrorKind::BadSection)
+        }
+        let a = skip_space(c, s + 1)
+        let b = trim_end(c[0:close], a)
+        if b <= a {
+            return Result::Err(ErrorKind::BadSection)
+        }
+        if o.lower_sections {
+            append_lower(&mut name, c[a:b])
+        } else {
+            std::append_bytes(&mut name, c[a:b])
+        }
+    }
+    let rest = skip_space(c, close + 1)
+    if rest < len(c) && !is_comment_char(o, c[rest]) {
+        return Result::Err(ErrorKind::BadSection)
+    }
+    p.section = name
+    p.have_section = true
+    return Result::Ok(true)
+}
+
+// Handle one physical line: `raw` with its line ending, content length `ce`.
+fn ini_line(p: &mut IniParser, o: &IniOptions, raw: &[u8], ce: i32, lineno: i32) -> Result<bool, ErrorKind> {
+    let c = raw[0:ce]
+    p.err_line = lineno
+    let git = quote_code(o.quotes) == 2
+    if p.git_open {
+        push_line(p, LineKind::Continuation, raw, lineno)
+        p.multi = true
+        p.err_line = p.lines[p.cur].line
+        let done = git_value(p, o, c, 0)?
+        if done {
+            git_finish(p)
+        }
+        return Result::Ok(true)
+    }
+    if p.pending && p.cur >= 0 {
+        let s = skip_space(c, 0)
+        var cont = false
+        let e = value_piece(o, c, s, false, &mut cont)
+        {
+            let i = p.cur
+            let w = &mut p.lines[i]
+            std::append_bytes(&mut w.value, c[s:e])
+        }
+        push_line(p, LineKind::Continuation, raw, lineno)
+        p.multi = true
+        p.pending = cont
+        if !cont && !o.multiline {
+            let closed = ini_close(p, o)?
+        }
+        return Result::Ok(true)
+    }
+    let s = skip_space(c, 0)
+    if s >= len(c) {
+        if o.multiline && p.cur >= 0 {
+            if o.multiline_blank_lines {
+                {
+                    let i = p.cur
+                    let w = &mut p.lines[i]
+                    push(w.value, '\n')
+                }
+                push_line(p, LineKind::Continuation, raw, lineno)
+                p.multi = true
+                return Result::Ok(true)
+            }
+            let closed = ini_close(p, o)?
+        }
+        if o.multiline && !o.multiline_blank_lines {
+            p.indent = 2147483647
+        }
+        push_line(p, LineKind::Blank, raw, lineno)
+        return Result::Ok(true)
+    }
+    if is_comment_char(o, c[s]) {
+        push_line(p, LineKind::Comment, raw, lineno)
+        return Result::Ok(true)
+    }
+    if o.multiline && p.cur >= 0 && s > p.indent {
+        var cont = false
+        let e = value_piece(o, c, s, false, &mut cont)
+        {
+            let i = p.cur
+            let w = &mut p.lines[i]
+            push(w.value, '\n')
+            std::append_bytes(&mut w.value, c[s:e])
+        }
+        push_line(p, LineKind::Continuation, raw, lineno)
+        p.multi = true
+        p.pending = cont
+        return Result::Ok(true)
+    }
+    let closed = ini_close(p, o)?
+    p.err_line = lineno
+    p.indent = s
+    if c[s] == '[' {
+        let ok = ini_section(p, o, c, s)?
+        push_line(p, LineKind::Section, raw, lineno)
+        return Result::Ok(true)
+    }
+    // A key line.
+    var t_end = trim_end(c, s)
+    var sep = -1
+    var i = s
+    while i < t_end {
+        if c[i] == '=' || (o.colon && c[i] == ':') {
+            sep = i
+            break
+        }
+        i += 1
+    }
+    if o.inline_comments {
+        var limit = t_end
+        if sep >= 0 {
+            limit = sep
+        }
+        var k = s + 1
+        while k < limit {
+            if is_comment_char(o, c[k]) && (!o.inline_needs_space || is_space(c[k - 1])) {
+                t_end = trim_end(c[0:k], s)
+                sep = -1
+                break
+            }
+            k += 1
+        }
+    }
+    if !p.have_section && !o.global_keys {
+        return Result::Err(ErrorKind::NoSection)
+    }
+    var key_end = t_end
+    var value_start = t_end
+    var value_end = t_end
+    var flag = true
+    var cont = false
+    var git_done = true
+    if sep >= 0 {
+        flag = false
+        key_end = trim_end(c[0:sep], s)
+        if key_end <= s {
+            return Result::Err(ErrorKind::EmptyKey)
+        }
+        value_start = skip_space(c, sep + 1)
+        if git {
+            p.gval = seq_new()
+            p.gquote = false
+            p.gcomment = false
+            p.gtrim = 0
+            p.gend = value_start
+            git_done = git_value(p, o, c, sep + 1)?
+            value_end = value_start
+        } else {
+            value_end = value_piece(o, c, value_start, true, &mut cont)
+        }
+    } else if !o.allow_no_value {
+        return Result::Err(ErrorKind::MissingSeparator)
+    }
+    var key: bytes = seq_new()
+    if o.lower_keys {
+        append_lower(&mut key, c[s:key_end])
+    } else {
+        std::append_bytes(&mut key, c[s:key_end])
+    }
+    if dup_code(o.duplicates) == 2 {
+        var name: bytes = seq_new()
+        append_name(&mut name, &p.section, &key)
+        if std::map_contains(&p.seen, &name) {
+            p.err_name = name
+            return Result::Err(ErrorKind::DuplicateKey)
+        }
+        let put = std::map_put(&mut p.seen, &name, 1)
+    }
+    var value: bytes = seq_new()
+    if !flag && !git {
+        var from = value_start
+        if from > value_end {
+            from = value_end
+        }
+        std::append_bytes(&mut value, c[from:value_end])
+        if value_start > value_end {
+            value_start = value_end
+        }
+    }
+    let index = len(p.lines)
+    push(p.lines, IniLine {
+        kind: LineKind::Key,
+        raw: std::clone_bytes(raw),
+        section: std::clone_bytes(&p.section),
+        key: key,
+        value: value,
+        line: lineno,
+        flag: flag,
+        key_end: key_end,
+        value_start: value_start,
+        value_end: value_end,
+    })
+    if flag {
+        return Result::Ok(true)
+    }
+    p.cur = index
+    p.multi = false
+    if git {
+        if git_done {
+            git_finish(p)
+        } else {
+            p.git_open = true
+        }
+        return Result::Ok(true)
+    }
+    p.pending = cont
+    if !cont && !o.multiline {
+        let done = ini_close(p, o)?
+    }
+    return Result::Ok(true)
+}
+
+/// Parse an INI file into an `IniFile` that keeps every line.
+///
+/// `name` is the source name used in errors and origins. A UTF-8 byte order
+/// mark is skipped; lines end with LF or CRLF. An error names the line.
+pub fn ini_parse(input: &[u8], name: &str, options: &IniOptions) -> Result<IniFile, Error> {
+    let source = std::bytes_from_str(name)
+    if len(input) > max_input_len() {
+        return Result::Err(err_at(ErrorKind::TooLarge, &source, 0))
+    }
+    var p = IniParser {
+        lines: seq_new(),
+        section: seq_new(),
+        have_section: false,
+        cur: -1,
+        pending: false,
+        multi: false,
+        indent: 0,
+        git_open: false,
+        gval: seq_new(),
+        gquote: false,
+        gcomment: false,
+        gtrim: 0,
+        gend: 0,
+        seen: std::map_new(),
+        err_line: 0,
+        err_name: seq_new(),
+    }
+    var pos = 0
+    var bom = false
+    if len(input) >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
+        bom = true
+        pos = 3
+    }
+    var crlf = false
+    var lineno = 0
+    var failed = false
+    var kind = ErrorKind::BadSection
+    while pos < len(input) {
+        lineno += 1
+        let nl = find_byte(input, '\n', pos)
+        var end = len(input)
+        var ce = end - pos
+        if nl >= 0 {
+            end = nl + 1
+            ce = nl - pos
+            if ce > 0 && input[nl - 1] == '\r' {
+                ce -= 1
+                if lineno == 1 {
+                    crlf = true
+                }
+            }
+        }
+        match ini_line(&mut p, options, input[pos:end], ce, lineno) {
+            Ok(v) => { }
+            Err(k) => {
+                failed = true
+                kind = k
+            }
+        }
+        if failed {
+            break
+        }
+        pos = end
+    }
+    var open_end = false
+    if !failed {
+        open_end = p.git_open || (p.pending && p.cur >= 0)
+        if p.git_open {
+            if p.gquote {
+                failed = true
+                kind = ErrorKind::UnterminatedQuote
+                p.err_line = p.lines[p.cur].line
+            } else {
+                if p.gtrim != 0 {
+                    let n = p.gtrim
+                    truncate(&mut p.gval, n)
+                }
+                p.multi = true
+                git_finish(&mut p)
+            }
+        } else {
+            match ini_close(&mut p, options) {
+                Ok(v) => { }
+                Err(k) => {
+                    failed = true
+                    kind = k
+                }
+            }
+        }
+    }
+    if failed {
+        var e = err_at(kind, &source, p.err_line)
+        e.name = std::clone_bytes(&p.err_name)
+        return Result::Err(e)
+    }
+    var lines: [IniLine] = seq_new()
+    // Move the lines out of the parser.
+    while true {
+        match pop(p.lines) {
+            Some(l) => { push(lines, l) }
+            None => { break }
+        }
+    }
+    let n = len(lines)
+    for i in 0..n / 2 {
+        swap(lines, i, n - 1 - i)
+    }
+    return Result::Ok(IniFile { lines: lines, options: *options, name: source, crlf: crlf, bom: bom, open_end: open_end })
+}
+
+/// An empty `IniFile` with the given dialect, to build a file with `ini_set`.
+pub fn ini_new(options: &IniOptions) -> IniFile {
+    return IniFile { lines: seq_new(), options: *options, name: seq_new(), crlf: false, bom: false, open_end: false }
+}
+
+/// Append the file's text to `out`. For a file that was parsed and not
+/// changed, this is the input, byte for byte.
+pub fn ini_write(doc: &IniFile, out: &mut bytes) {
+    if doc.bom {
+        push(out, 239)
+        push(out, 187)
+        push(out, 191)
+    }
+    for i in 0..len(doc.lines) {
+        let l = &doc.lines[i]
+        std::append_bytes(out, &l.raw)
+    }
+}
+
+/// The settings of the file as a `Config`, with the file's name and line
+/// numbers as origins and the duplicates policy of its options applied.
+pub fn ini_config(doc: &IniFile) -> Config {
+    var cfg = new_config()
+    let source = add_source(&mut cfg, &doc.name)
+    let policy = dup_code(doc.options.duplicates)
+    // Collect: the list text of each name seen more than once, built as the
+    // values come so that the time stays linear.
+    var lists: Map<bytes> = std::map_new()
+    for i in 0..len(doc.lines) {
+        let l = &doc.lines[i]
+        if line_code(l.kind) != 3 {
+            continue
+        }
+        if policy == 0 || policy == 2 {
+            let at = set_from(&mut cfg, &l.section, &l.key, &l.value, source, l.line, l.flag)
+            continue
+        }
+        let had = find_in(&cfg, &l.section, &l.key)
+        if had < 0 {
+            let at = set_from(&mut cfg, &l.section, &l.key, &l.value, source, l.line, l.flag)
+            continue
+        }
+        if policy == 1 {
+            continue
+        }
+        var name: bytes = seq_new()
+        append_name(&mut name, &l.section, &l.key)
+        var at = std::map_index(&lists, &name)
+        if at < 0 {
+            var first: bytes = seq_new()
+            {
+                let e = &cfg.entries[had]
+                append_list_item(&mut first, &e.value)
+            }
+            at = std::map_put(&mut lists, &name, first)
+        }
+        let w = &mut lists.values[at]
+        append_list_item(w, &l.value)
+    }
+    for k in 0..std::map_len(&lists) {
+        let at = find(&cfg, &lists.keys[k])
+        let text = std::clone_bytes(&lists.values[k])
+        let e = &mut cfg.entries[at]
+        e.value = text
+        e.flag = false
+    }
+    return cfg
+}
+
+/// Parse an INI file straight into a `Config`: `ini_parse`, then
+/// `ini_config`.
+pub fn ini_load(input: &[u8], name: &str, options: &IniOptions) -> Result<Config, Error> {
+    let doc = ini_parse(input, name, options)?
+    return Result::Ok(ini_config(&doc))
+}
+
+fn norm_key(o: &IniOptions, key: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    if o.lower_keys {
+        append_lower(&mut out, key)
+    } else {
+        std::append_bytes(&mut out, key)
+    }
+    return out
+}
+
+fn norm_section(o: &IniOptions, name: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    if !o.lower_sections {
+        std::append_bytes(&mut out, name)
+        return out
+    }
+    var head = len(name)
+    if o.subsections {
+        let dot = find_byte(name, '.', 0)
+        if dot >= 0 {
+            head = dot
+        }
+    }
+    append_lower(&mut out, name[0:head])
+    std::append_bytes(&mut out, name[head:])
+    return out
+}
+
+// The index of the key line that holds the effective value of `key` in
+// `section` (both normalized), or -1.
+fn ini_find(doc: &IniFile, section: &[u8], key: &[u8]) -> i32 {
+    let first = dup_code(doc.options.duplicates) == 1
+    var found = -1
+    for i in 0..len(doc.lines) {
+        let l = &doc.lines[i]
+        if line_code(l.kind) == 3 && std::bytes_eq(&l.key, key) && std::bytes_eq(&l.section, section) {
+            found = i
+            if first {
+                return i
+            }
+        }
+    }
+    return found
+}
+
+/// Append the value of `key` in `section` to `out` (the empty section name
+/// is the keys before any header). Returns whether the key is present. With
+/// duplicates, this is the last occurrence, or the first under
+/// `Duplicates::FirstWins`.
+pub fn ini_get(doc: &IniFile, section: &str, key: &str, out: &mut bytes) -> bool {
+    return ini_get_bytes(doc, &std::bytes_from_str(section), &std::bytes_from_str(key), out)
+}
+
+/// `ini_get` for a section and a key held as bytes.
+pub fn ini_get_bytes(doc: &IniFile, section: &[u8], key: &[u8], out: &mut bytes) -> bool {
+    let s = norm_section(&doc.options, section)
+    let k = norm_key(&doc.options, key)
+    let at = ini_find(doc, &s, &k)
+    if at < 0 {
+        return false
+    }
+    let l = &doc.lines[at]
+    std::append_bytes(out, &l.value)
+    return true
+}
+
+/// Whether `key` is present in `section`.
+pub fn ini_has(doc: &IniFile, section: &str, key: &str) -> bool {
+    let s = norm_section(&doc.options, &std::bytes_from_str(section))
+    let k = norm_key(&doc.options, &std::bytes_from_str(key))
+    return ini_find(doc, &s, &k) >= 0
+}
+
+fn ini_key_ok(o: &IniOptions, key: &[u8]) -> bool {
+    let n = len(key)
+    if n == 0 {
+        return false
+    }
+    if is_space(key[0]) || is_space(key[n - 1]) || key[0] == '[' || is_comment_char(o, key[0]) {
+        return false
+    }
+    for i in 0..n {
+        let c = key[i]
+        if c == '\n' || c == '\r' || c == '=' || (c == ':' && o.colon) {
+            return false
+        }
+        if o.inline_comments && is_comment_char(o, c) && i > 0 {
+            if !o.inline_needs_space || is_space(key[i - 1]) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Append the header line text for `name` (no line ending). False when the
+// name cannot be written in this dialect.
+fn ini_header(o: &IniOptions, name: &[u8], out: &mut bytes) -> bool {
+    let n = len(name)
+    if n == 0 || is_space(name[0]) || is_space(name[n - 1]) {
+        return false
+    }
+    var head = n
+    if o.subsections {
+        let dot = find_byte(name, '.', 0)
+        if dot == 0 {
+            return false
+        }
+        if dot > 0 {
+            head = dot
+        }
+    }
+    for i in 0..n {
+        let c = name[i]
+        if c == '\n' || c == '\r' {
+            return false
+        }
+        if i < head {
+            if c == ']' {
+                return false
+            }
+            if o.subsections && (is_space(c) || c == '"') {
+                return false
+            }
+        }
+    }
+    push(out, '[')
+    std::append_bytes(out, name[0:head])
+    if head < n {
+        std::append_str(out, " \"")
+        for i in head + 1..n {
+            let c = name[i]
+            if c == '"' || c == '\\' {
+                push(out, '\\')
+            }
+            push(out, c)
+        }
+        push(out, '"')
+    }
+    push(out, ']')
+    return true
+}
+
+// Whether `v[from:to]` holds a character that would start an inline comment.
+fn has_comment_start(o: &IniOptions, v: &[u8], from: i32, to: i32) -> bool {
+    if !o.inline_comments {
+        return false
+    }
+    for i in from..to {
+        if is_comment_char(o, v[i]) && (!o.inline_needs_space || i == from || is_space(v[i - 1])) {
+            return true
+        }
+    }
+    return false
+}
+
+// Append the text that reads back as `v` in this dialect. `nl` and `indent`
+// are used between the lines of an indented multi-line value. False when the
+// value cannot be written.
+fn ini_encode(o: &IniOptions, v: &[u8], nl: &[u8], indent: &[u8], out: &mut bytes) -> bool {
+    let n = len(v)
+    if n == 0 {
+        return true
+    }
+    let mode = quote_code(o.quotes)
+    if mode == 2 {
+        var quote = is_space(v[0]) || is_space(v[n - 1]) || v[0] == '\n' || v[n - 1] == '\n'
+        for c in v {
+            if c == ';' || c == '#' {
+                quote = true
+            }
+        }
+        if quote {
+            push(out, '"')
+        }
+        for c in v {
+            if c == '\\' || c == '"' {
+                push(out, '\\')
+                push(out, c)
+            } else if c == '\n' {
+                std::append_str(out, "\\n")
+            } else if c == '\t' {
+                std::append_str(out, "\\t")
+            } else if c == 8 {
+                std::append_str(out, "\\b")
+            } else {
+                push(out, c)
+            }
+        }
+        if quote {
+            push(out, '"')
+        }
+        return true
+    }
+    var newline = false
+    for c in v {
+        if c == '\n' || c == '\r' {
+            newline = true
+        }
+    }
+    let edge = is_space(v[0]) || is_space(v[n - 1]) || v[0] == '\n' || v[n - 1] == '\n'
+    var special = has_comment_start(o, v, 0, n)
+    if o.continuation && v[n - 1] == '\\' {
+        special = true
+    }
+    if mode == 1 && (v[0] == '"' || (o.single_quotes && v[0] == '\'')) {
+        special = true
+    }
+    if !newline && !edge && !special {
+        std::append_bytes(out, v)
+        return true
+    }
+    if mode == 1 {
+        push(out, '"')
+        for c in v {
+            if c == '\\' || c == '"' {
+                push(out, '\\')
+                push(out, c)
+            } else if c == '\n' {
+                std::append_str(out, "\\n")
+            } else if c == '\t' {
+                std::append_str(out, "\\t")
+            } else if c == '\r' {
+                std::append_str(out, "\\r")
+            } else {
+                push(out, c)
+            }
+        }
+        push(out, '"')
+        return true
+    }
+    // No quoting: only an indented multi-line value can hold newlines.
+    if !o.multiline || edge || special {
+        return false
+    }
+    var start = 0
+    var text: bytes = seq_new()
+    while start <= n {
+        var stop = find_byte(v, '\n', start)
+        if stop < 0 {
+            stop = n
+        }
+        if stop == start || is_space(v[start]) || is_space(v[stop - 1]) || is_comment_char(o, v[start]) {
+            return false
+        }
+        if has_comment_start(o, v, start, stop) || (o.continuation && v[stop - 1] == '\\') {
+            return false
+        }
+        for i in start..stop {
+            if v[i] == '\r' {
+                return false
+            }
+        }
+        if start > 0 {
+            std::append_bytes(&mut text, nl)
+            std::append_bytes(&mut text, indent)
+        }
+        std::append_bytes(&mut text, v[start:stop])
+        start = stop + 1
+    }
+    std::append_bytes(out, &text)
+    return true
+}
+
+fn ini_remove_line(doc: &mut IniFile, at: i32) {
+    let n = len(doc.lines)
+    for j in at..n - 1 {
+        swap(doc.lines, j, j + 1)
+    }
+    match pop(doc.lines) {
+        Some(l) => { }
+        None => { }
+    }
+}
+
+fn ini_insert_line(doc: &mut IniFile, at: i32, line: IniLine) {
+    push(doc.lines, line)
+    var j = len(doc.lines) - 1
+    while j > at {
+        swap(doc.lines, j, j - 1)
+        j -= 1
+    }
+}
+
+// Remove the continuation lines of the key line at `at`. Returns how many.
+fn ini_drop_continuations(doc: &mut IniFile, at: i32) -> i32 {
+    var removed = 0
+    var j = at + 1
+    while j < len(doc.lines) {
+        let code = line_code(doc.lines[j].kind)
+        if code == 4 {
+            ini_remove_line(doc, j)
+            removed += 1
+        } else if code == 1 {
+            j += 1
+        } else {
+            break
+        }
+    }
+    return removed
+}
+
+fn ini_newline(doc: &IniFile) -> bytes {
+    var nl: bytes = seq_new()
+    if doc.crlf {
+        push(nl, '\r')
+    }
+    push(nl, '\n')
+    return nl
+}
+
+// Make sure the line at `at` ends with a line ending.
+fn ini_terminate(doc: &mut IniFile, at: i32) {
+    if at < 0 || at >= len(doc.lines) {
+        return
+    }
+    let nl = ini_newline(doc)
+    let w = &mut doc.lines[at]
+    let n = len(w.raw)
+    if n == 0 || w.raw[n - 1] != '\n' {
+        std::append_bytes(&mut w.raw, &nl)
+    }
+}
+
+fn ends_in_backslash(raw: &[u8]) -> bool {
+    let e = trim_end(raw, 0)
+    return e > 0 && raw[e - 1] == '\\'
+}
+
+fn plain_line(kind: LineKind, raw: bytes, section: &[u8]) -> IniLine {
+    return IniLine {
+        kind: kind,
+        raw: raw,
+        section: std::clone_bytes(section),
+        key: seq_new(),
+        value: seq_new(),
+        line: 0,
+        flag: false,
+        key_end: 0,
+        value_start: 0,
+        value_end: 0,
+    }
+}
+
+/// Set `key` in `section` to `value`, changing as little text as possible.
+///
+///   - If the key is there, only the value text on its line changes: the
+///     key's spelling, the spacing around the separator and a trailing
+///     inline comment stay. Continuation lines of the old value go.
+///   - If the section is there but not the key, a line is added after the
+///     section's last key, with the indentation and separator of the last
+///     key that has a value (lined up with it when two or more spaces stand
+///     before its separator), or as `key = value` in an empty section. In a
+///     dialect with indented multi-line values the new line is indented so
+///     that it neither continues the value above it nor takes in the line
+///     below it.
+///   - Otherwise a `[section]` header and the key are appended at the end of
+///     the file, after a blank line. The empty section name adds the key
+///     before the first header.
+///
+/// The value is quoted or escaped as the dialect requires. Returns false,
+/// changing nothing, when the key, the section name or the value cannot be
+/// written in the file's dialect: for example a value with a newline when
+/// quotes and multi-line values are both off, or a key containing `=`.
+pub fn ini_set(doc: &mut IniFile, section: &str, key: &str, value: &str) -> bool {
+    return ini_set_bytes(doc, &std::bytes_from_str(section), &std::bytes_from_str(key), &std::bytes_from_str(value))
+}
+
+/// `ini_set` for a section, a key and a value held as bytes.
+pub fn ini_set_bytes(doc: &mut IniFile, section: &[u8], key: &[u8], value: &[u8]) -> bool {
+    let o = doc.options
+    let s = norm_section(&o, section)
+    let k = norm_key(&o, key)
+    if !ini_key_ok(&o, &k) {
+        return false
+    }
+    let nl = ini_newline(doc)
+    let at = ini_find(doc, &s, &k)
+    if at >= 0 {
+        var indent: bytes = seq_new()
+        {
+            let l = &doc.lines[at]
+            let lead = skip_space(&l.raw, 0)
+            std::append_bytes(&mut indent, l.raw[0:lead])
+        }
+        std::append_str(&mut indent, "    ")
+        var enc: bytes = seq_new()
+        if !ini_encode(&o, value, &nl, &indent, &mut enc) {
+            return false
+        }
+        let dropped = ini_drop_continuations(doc, at)
+        var raw: bytes = seq_new()
+        var value_start = 0
+        var value_end = 0
+        {
+            let l = &doc.lines[at]
+            let n = len(l.raw)
+            if l.flag {
+                std::append_bytes(&mut raw, l.raw[0:l.key_end])
+                std::append_str(&mut raw, " = ")
+            } else {
+                std::append_bytes(&mut raw, l.raw[0:l.value_start])
+            }
+            value_start = len(raw)
+            std::append_bytes(&mut raw, &enc)
+            value_end = len(raw)
+            if dropped > 0 || l.value_end < 0 || l.value_end < l.value_start {
+                // The old value spanned lines: keep only the line ending.
+                if n > 0 && l.raw[n - 1] == '\n' {
+                    std::append_bytes(&mut raw, &nl)
+                }
+            } else if l.flag {
+                std::append_bytes(&mut raw, l.raw[l.key_end:])
+            } else {
+                std::append_bytes(&mut raw, l.raw[l.value_end:])
+            }
+        }
+        var multi = false
+        for c in &enc {
+            if *c == '\n' {
+                multi = true
+            }
+        }
+        let w = &mut doc.lines[at]
+        w.raw = raw
+        w.value = std::clone_bytes(value)
+        w.flag = false
+        w.value_start = value_start
+        w.value_end = value_end
+        if multi {
+            w.value_end = -1
+        }
+        return true
+    }
+    // A new key: find where it goes and what its neighbours look like.
+    var probe: bytes = seq_new()
+    if !ini_encode(&o, value, &nl, &nl, &mut probe) {
+        return false
+    }
+    var header = -1
+    var first_header = -1
+    for i in 0..len(doc.lines) {
+        let l = &doc.lines[i]
+        if line_code(l.kind) == 2 {
+            if first_header < 0 {
+                first_header = i
+            }
+            if std::bytes_eq(&l.section, &s) {
+                header = i
+            }
+        }
+    }
+    var head_text: bytes = seq_new()
+    if len(s) > 0 && header < 0 {
+        if !ini_header(&o, &s, &mut head_text) {
+            return false
+        }
+    }
+    // When the file ends inside a value continued by a final backslash, end
+    // the value with an empty line before adding anything after it.
+    let last_line = len(doc.lines) - 1
+    var open = false
+    if doc.open_end && last_line >= 0 {
+        let l = &doc.lines[last_line]
+        open = line_code(l.kind) >= 3 && ends_in_backslash(&l.raw)
+    }
+    if open {
+        ini_terminate(doc, last_line)
+        var sec: bytes = seq_new()
+        {
+            let l = &doc.lines[last_line]
+            sec = std::clone_bytes(&l.section)
+        }
+        push(doc.lines, plain_line(LineKind::Continuation, std::clone_bytes(&nl), &sec))
+    }
+    doc.open_end = false
+    var from = 0
+    var to = len(doc.lines)
+    if len(s) == 0 {
+        if first_header >= 0 {
+            to = first_header
+        }
+    } else if header >= 0 {
+        from = header + 1
+        for i in from..len(doc.lines) {
+            if line_code(doc.lines[i].kind) == 2 {
+                to = i
+                break
+            }
+        }
+    } else {
+        from = to
+    }
+    var after = from - 1
+    // The neighbour whose layout a new key copies: the last key with a
+    // value, else the last key with a separator.
+    var style = -1
+    var style_any = -1
+    for i in from..to {
+        let code = line_code(doc.lines[i].kind)
+        if code == 3 || code == 4 {
+            after = i
+        }
+        if code == 3 && !doc.lines[i].flag {
+            style_any = i
+            let l = &doc.lines[i]
+            if len(l.value) > 0 {
+                style = i
+            }
+        }
+    }
+    if style < 0 {
+        style = style_any
+    }
+    if len(s) == 0 && after < 0 && first_header < 0 {
+        // No header and no key yet: after whatever the file has.
+        after = len(doc.lines) - 1
+    }
+    var indent: bytes = seq_new()
+    // The separator: whitespace, one `=` or `:`, whitespace. `column` is
+    // where the neighbour's separator stands when two or more spaces before
+    // it suggest that separators are aligned.
+    var pre = std::bytes_from_str(" ")
+    var sep_char: u8 = '='
+    var post = std::bytes_from_str(" ")
+    var column = -1
+    if style >= 0 {
+        let l = &doc.lines[style]
+        let lead = skip_space(&l.raw, 0)
+        std::append_bytes(&mut indent, l.raw[0:lead])
+        if l.value_start >= l.key_end && l.value_start <= len(l.raw) && l.key_end > lead {
+            let sp = l.raw[l.key_end:l.value_start]
+            var j = 0
+            while j < len(sp) && is_space(sp[j]) {
+                j += 1
+            }
+            if j < len(sp) {
+                pre = std::clone_bytes(sp[0:j])
+                sep_char = sp[j]
+                post = std::clone_bytes(sp[j + 1:])
+                if len(l.value) == 0 {
+                    post = seq_new()
+                    if j > 0 {
+                        push(post, ' ')
+                    }
+                }
+                var spaces = j > 0
+                for c in pre {
+                    if c != ' ' {
+                        spaces = false
+                    }
+                }
+                if spaces && j > 1 {
+                    column = l.key_end - lead + j
+                }
+            }
+        }
+    }
+    if o.multiline && after >= 0 && line_code(doc.lines[after].kind) >= 3 {
+        // The new key must not be indented deeper than the key it follows,
+        // or it would continue that key's value.
+        var kl = after
+        while kl > 0 && line_code(doc.lines[kl].kind) != 3 {
+            kl -= 1
+        }
+        let l = &doc.lines[kl]
+        let lead = skip_space(&l.raw, 0)
+        if len(indent) > lead {
+            indent = std::clone_bytes(l.raw[0:lead])
+            column = -1
+        }
+    }
+    if o.multiline && !(len(s) > 0 && header < 0) {
+        // The next line that is not blank or a comment must not turn into a
+        // continuation of the new key: indent the key as deep as that line.
+        var nx = after + 1
+        while nx < len(doc.lines) && line_code(doc.lines[nx].kind) <= 1 {
+            nx += 1
+        }
+        if nx < len(doc.lines) {
+            var deeper_next = false
+            {
+                let l = &doc.lines[nx]
+                let lead = skip_space(&l.raw, 0)
+                if lead > len(indent) {
+                    deeper_next = true
+                    indent = std::clone_bytes(l.raw[0:lead])
+                }
+            }
+            if deeper_next && after >= 0 && line_code(doc.lines[after].kind) >= 3 {
+                // That line follows a key only because a blank line ended the
+                // key's value: put the new key after the blank line too.
+                var b = nx - 1
+                while b > after && line_code(doc.lines[b].kind) == 1 {
+                    b -= 1
+                }
+                after = b
+            }
+        }
+    }
+    var deeper = std::clone_bytes(&indent)
+    std::append_str(&mut deeper, "    ")
+    var enc: bytes = seq_new()
+    if !ini_encode(&o, value, &nl, &deeper, &mut enc) {
+        return false
+    }
+    var raw: bytes = seq_new()
+    std::append_bytes(&mut raw, &indent)
+    let key_start = len(raw)
+    // Keep the key as the caller spelled it, apart from the dialect's case.
+    std::append_bytes(&mut raw, &k)
+    let key_end = len(raw)
+    if column >= 0 {
+        var pad = column - len(k)
+        if pad < 1 {
+            pad = 1
+        }
+        for p in 0..pad {
+            push(raw, ' ')
+        }
+    } else {
+        std::append_bytes(&mut raw, &pre)
+    }
+    push(raw, sep_char)
+    if len(enc) > 0 {
+        std::append_bytes(&mut raw, &post)
+    }
+    let value_start = len(raw)
+    std::append_bytes(&mut raw, &enc)
+    var value_end = len(raw)
+    for c in &enc {
+        if *c == '\n' {
+            value_end = -1
+        }
+    }
+    std::append_bytes(&mut raw, &nl)
+    if len(s) > 0 && header < 0 {
+        // A new section at the end of the file.
+        let last = len(doc.lines) - 1
+        ini_terminate(doc, last)
+        if last >= 0 && line_code(doc.lines[last].kind) != 0 {
+            push(doc.lines, plain_line(LineKind::Blank, std::clone_bytes(&nl), &s))
+        }
+        std::append_bytes(&mut head_text, &nl)
+        push(doc.lines, plain_line(LineKind::Section, head_text, &s))
+        after = len(doc.lines) - 1
+    }
+    ini_terminate(doc, after)
+    ini_insert_line(doc, after + 1, IniLine {
+        kind: LineKind::Key,
+        raw: raw,
+        section: s,
+        key: k,
+        value: std::clone_bytes(value),
+        line: 0,
+        flag: false,
+        key_end: key_end,
+        value_start: value_start,
+        value_end: value_end,
+    })
+    return true
+}
+
+/// Remove every line that sets `key` in `section`, with the continuation
+/// lines of its value. Comments stay. Returns whether anything was removed.
+pub fn ini_remove(doc: &mut IniFile, section: &str, key: &str) -> bool {
+    let s = norm_section(&doc.options, &std::bytes_from_str(section))
+    let k = norm_key(&doc.options, &std::bytes_from_str(key))
+    var removed = false
+    var i = 0
+    while i < len(doc.lines) {
+        var hit = false
+        {
+            let l = &doc.lines[i]
+            hit = line_code(l.kind) == 3 && std::bytes_eq(&l.key, &k) && std::bytes_eq(&l.section, &s)
+        }
+        if hit {
+            let dropped = ini_drop_continuations(doc, i)
+            ini_remove_line(doc, i)
+            removed = true
+        } else {
+            i += 1
+        }
+    }
+    return removed
+}
+
+/// Remove `section`: each of its headers and the lines under it, except the
+/// comment lines directly above the next header, which are taken to belong
+/// to that one. For the empty section name, the key lines before the first
+/// header are removed and nothing else. Returns whether anything was removed.
+pub fn ini_remove_section(doc: &mut IniFile, section: &str) -> bool {
+    let s = norm_section(&doc.options, &std::bytes_from_str(section))
+    var removed = false
+    var i = 0
+    while i < len(doc.lines) {
+        var code = 0
+        var same = false
+        {
+            let l = &doc.lines[i]
+            code = line_code(l.kind)
+            same = std::bytes_eq(&l.section, &s)
+        }
+        if len(s) == 0 {
+            if code == 2 {
+                break
+            }
+            if code == 3 || code == 4 {
+                ini_remove_line(doc, i)
+                removed = true
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if code != 2 || !same {
+            i += 1
+            continue
+        }
+        var stop = len(doc.lines)
+        for j in i + 1..len(doc.lines) {
+            if line_code(doc.lines[j].kind) == 2 {
+                stop = j
+                break
+            }
+        }
+        if stop < len(doc.lines) {
+            while stop > i + 1 && line_code(doc.lines[stop - 1].kind) == 1 {
+                stop -= 1
+            }
+        }
+        for j in i..stop {
+            ini_remove_line(doc, i)
+        }
+        removed = true
+    }
+    return removed
+}
+
+/// Write `cfg` as an INI file in the given dialect: the settings outside any
+/// section first, then each section under its header in order of first
+/// appearance, with a blank line between sections. Values are quoted or
+/// escaped as the dialect requires. Returns false as soon as a section name,
+/// a key or a value cannot be written in the dialect; `out` then holds the
+/// text up to that point.
+pub fn ini_write_config(cfg: &Config, options: &IniOptions, out: &mut bytes) -> bool {
+    var groups: Map<[i32]> = std::map_new()
+    let empty: bytes = seq_new()
+    let none: [i32] = seq_new()
+    let first = std::map_index_or_put(&mut groups, &empty, none)
+    for i in 0..len(cfg.entries) {
+        let e = &cfg.entries[i]
+        let fresh: [i32] = seq_new()
+        let at = std::map_index_or_put(&mut groups, &e.section, fresh)
+        let g = &mut groups.values[at]
+        push(g, i)
+    }
+    let nl = std::bytes_from_str("\n")
+    let indent = std::bytes_from_str("    ")
+    var written = false
+    for g in 0..std::map_len(&groups) {
+        let members = &groups.values[g]
+        if len(members) == 0 {
+            continue
+        }
+        if g > 0 {
+            if written {
+                push(out, '\n')
+            }
+            if !ini_header(options, &groups.keys[g], out) {
+                return false
+            }
+            push(out, '\n')
+        }
+        written = true
+        for m in 0..len(members) {
+            let e = &cfg.entries[members[m]]
+            if !ini_key_ok(options, &e.key) {
+                return false
+            }
+            std::append_bytes(out, &e.key)
+            if e.flag && options.allow_no_value && len(e.value) == 0 {
+                push(out, '\n')
+                continue
+            }
+            if len(e.value) == 0 {
+                std::append_str(out, " =\n")
+                continue
+            }
+            std::append_str(out, " = ")
+            if !ini_encode(options, &e.value, &nl, &indent, out) {
+                return false
+            }
+            push(out, '\n')
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Shared text helpers
+// ---------------------------------------------------------------------------
+
+// Append the UTF-8 encoding of code point `cp` (0 to 0x10FFFF).
+fn append_utf8(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+    } else if cp < 2048 {
+        push(out, (192 + cp / 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    } else if cp < 65536 {
+        push(out, (224 + cp / 4096) as u8)
+        push(out, (128 + (cp / 64) % 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    } else {
+        push(out, (240 + cp / 262144) as u8)
+        push(out, (128 + (cp / 4096) % 64) as u8)
+        push(out, (128 + (cp / 64) % 64) as u8)
+        push(out, (128 + cp % 64) as u8)
+    }
+}
+
+// The index of the next LF at or after `from`, or `len(s)`.
+fn line_end(s: &[u8], from: i32) -> i32 {
+    let at = find_byte(s, '\n', from)
+    if at < 0 {
+        return len(s)
+    }
+    return at
+}
+
+fn count_newlines(s: &[u8]) -> i32 {
+    var n = 0
+    for c in s {
+        if c == '\n' {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Append `s` with every CR that comes before an LF left out.
+fn append_lf(out: &mut bytes, s: &[u8]) {
+    for i in 0..len(s) {
+        if s[i] == '\r' && i + 1 < len(s) && s[i + 1] == '\n' {
+            continue
+        }
+        push(out, s[i])
+    }
+}
+
+fn skip_bom(input: &[u8]) -> i32 {
+    if len(input) >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
+        return 3
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// .env files
+// ---------------------------------------------------------------------------
+
+/// What `dotenv_load` does with a reference to a variable that is not
+/// defined (and has no default).
+pub enum Undefined {
+    /// It expands to nothing, as in a shell and in python-dotenv.
+    Empty,
+    /// The reference stays as written: `${NAME}` stays `${NAME}`.
+    Keep,
+    /// `Err` with kind `UndefinedVariable` and the variable's name.
+    Error,
+}
+
+/// The `.env` dialect. Start from `dotenv_options()` and change fields.
+///
+///   - `expand`: expand `$NAME`, `${NAME}`, `${NAME:-default}` and
+///     `${NAME-default}` in unquoted and double-quoted values.
+///   - `undefined`: see `Undefined`.
+///   - `env_first`: a reference looks in the environment before the
+///     variables defined above it in the file (python-dotenv's
+///     `override=False`). Off by default: the file comes first.
+pub struct DotenvOptions {
+    expand: bool,
+    undefined: Undefined,
+    env_first: bool,
+}
+
+/// The default `.env` dialect: expansion on, undefined variables empty, the
+/// file's own variables before the environment.
+pub fn dotenv_options() -> DotenvOptions {
+    return DotenvOptions { expand: true, undefined: Undefined::Empty, env_first: false }
+}
+
+fn undefined_code(u: Undefined) -> i32 {
+    match u {
+        Empty => { return 0 }
+        Keep => { return 1 }
+        Error => { return 2 }
+    }
+}
+
+// Append the value of variable `name` in `cfg` (a setting outside any
+// section, not a bare flag). False when it is not there.
+fn var_value(cfg: &Config, name: &[u8], out: &mut bytes) -> bool {
+    let i = find(cfg, name)
+    if i < 0 {
+        return false
+    }
+    let e = &cfg.entries[i]
+    if e.flag || len(e.section) > 0 {
+        return false
+    }
+    std::append_bytes(out, &e.value)
+    return true
+}
+
+fn lookup_var(vars: &Config, env: &Config, env_first: bool, name: &[u8], out: &mut bytes) -> bool {
+    if env_first {
+        if var_value(env, name, out) {
+            return true
+        }
+        return var_value(vars, name, out)
+    }
+    if var_value(vars, name, out) {
+        return true
+    }
+    return var_value(env, name, out)
+}
+
+// The byte a double-quoted `\d` stands for, or -1 when `\d` is kept as it is.
+fn dq_escape(d: u8) -> i32 {
+    if d == '\\' || d == '\'' || d == '"' {
+        return d as i32
+    }
+    if d == 'a' {
+        return 7
+    }
+    if d == 'b' {
+        return 8
+    }
+    if d == 'f' {
+        return 12
+    }
+    if d == 'n' {
+        return 10
+    }
+    if d == 'r' {
+        return 13
+    }
+    if d == 't' {
+        return 9
+    }
+    if d == 'v' {
+        return 11
+    }
+    return -1
+}
+
+// Expand `s` from `*pos` into `out`, up to the end or, with `in_default`, up
+// to an unescaped `}` (left at `*pos`). `dq` decodes double-quote escapes.
+// `live` is false while skipping a default that is not used: undefined
+// variables there are not errors. `err` receives the name of an undefined
+// variable.
+fn expand_into(vars: &Config, env: &Config, o: &DotenvOptions, s: &[u8], pos: &mut i32, in_default: bool, dq: bool, depth: i32, live: bool, err: &mut bytes, out: &mut bytes) -> Result<bool, ErrorKind> {
+    let n = len(s)
+    let policy = undefined_code(o.undefined)
+    while *pos < n {
+        let i = *pos
+        let c = s[i]
+        if c == '\\' && i + 1 < n {
+            let d = s[i + 1]
+            if (d == '$' && o.expand) || (in_default && (d == '}' || d == '\\')) {
+                push(out, d)
+                *pos = i + 2
+                continue
+            }
+            if dq {
+                let v = dq_escape(d)
+                if v >= 0 {
+                    push(out, v as u8)
+                    *pos = i + 2
+                    continue
+                }
+            }
+            push(out, c)
+            *pos = i + 1
+            continue
+        }
+        if in_default && c == '}' {
+            return Result::Ok(true)
+        }
+        if c != '$' || !o.expand || i + 1 >= n {
+            push(out, c)
+            *pos = i + 1
+            continue
+        }
+        let next = s[i + 1]
+        if next == '{' {
+            var j = i + 2
+            while j < n && is_name_char(s[j]) {
+                j += 1
+            }
+            if j == i + 2 || !is_name_start(s[i + 2]) || j >= n {
+                return Result::Err(ErrorKind::BadSubstitution)
+            }
+            var val: bytes = seq_new()
+            let defined = lookup_var(vars, env, o.env_first, s[i + 2:j], &mut val)
+            let t = s[j]
+            if t == '}' {
+                *pos = j + 1
+                if defined {
+                    std::append_bytes(out, &val)
+                } else if policy == 1 {
+                    std::append_bytes(out, s[i:j + 1])
+                } else if policy == 2 && live {
+                    *err = std::clone_bytes(s[i + 2:j])
+                    return Result::Err(ErrorKind::UndefinedVariable)
+                }
+                continue
+            }
+            var colon = false
+            var k = j + 1
+            if t == ':' && j + 1 < n && s[j + 1] == '-' {
+                colon = true
+                k = j + 2
+            } else if t != '-' {
+                return Result::Err(ErrorKind::BadSubstitution)
+            }
+            if depth >= 16 {
+                return Result::Err(ErrorKind::TooDeep)
+            }
+            let use_default = !defined || (colon && len(val) == 0)
+            var dflt: bytes = seq_new()
+            *pos = k
+            let ok = expand_into(vars, env, o, s, pos, true, dq, depth + 1, live && use_default, err, &mut dflt)?
+            if *pos >= n {
+                return Result::Err(ErrorKind::BadSubstitution)
+            }
+            *pos = *pos + 1
+            if use_default {
+                std::append_bytes(out, &dflt)
+            } else {
+                std::append_bytes(out, &val)
+            }
+            continue
+        }
+        if is_name_start(next) {
+            var j = i + 1
+            while j < n && is_name_char(s[j]) {
+                j += 1
+            }
+            var val: bytes = seq_new()
+            let defined = lookup_var(vars, env, o.env_first, s[i + 1:j], &mut val)
+            *pos = j
+            if defined {
+                std::append_bytes(out, &val)
+            } else if policy == 1 {
+                std::append_bytes(out, s[i:j])
+            } else if policy == 2 && live {
+                *err = std::clone_bytes(s[i + 1:j])
+                return Result::Err(ErrorKind::UndefinedVariable)
+            }
+            continue
+        }
+        push(out, c)
+        *pos = i + 1
+    }
+    return Result::Ok(true)
+}
+
+fn is_env_key_char(c: u8) -> bool {
+    return is_name_char(c) || c == '.' || c == '-'
+}
+
+/// Parse a `.env` file into a `Config` of variables (keys outside any
+/// section), in file order, each with its line as origin.
+///
+/// The rules, as python-dotenv reads them except where noted:
+///
+///   - Blank lines and lines whose first non-blank character is `#` are
+///     skipped. A UTF-8 byte order mark is skipped; a CR before an LF is
+///     dropped.
+///   - A line is `[export ]NAME=VALUE`. `export` and spaces around the
+///     name, the `=` and the value are ignored. A name is letters, digits,
+///     `_`, `.` and `-` (`BadKey` otherwise; python-dotenv takes more).
+///   - `NAME` alone, with no `=`, is a flag: `Entry.flag` is set and the
+///     value is empty. A name followed by anything else is
+///     `MissingSeparator`.
+///   - An unquoted value runs to the end of the line; a `#` after a space or
+///     tab starts a comment, and trailing whitespace is dropped (`A=b#c` is
+///     `b#c`, `A=b #c` is `b`, `A= #c` is empty).
+///   - A single-quoted value is literal apart from `\'` and `\\`, and is
+///     not expanded (python-dotenv expands it; a shell does not).
+///   - A double-quoted value decodes `\\`, `\'`, `\"`, `\a`, `\b`, `\f`,
+///     `\n`, `\r`, `\t` and `\v`; another backslash stays.
+///   - Quoted values may span lines; a missing closing quote is
+///     `UnterminatedQuote`. After the closing quote only blanks and a `#`
+///     comment may follow (`TrailingText`; python-dotenv skips the line).
+///   - With `expand`, unquoted and double-quoted values expand `$NAME`,
+///     `${NAME}`, `${NAME:-default}` (the default when NAME is unset or
+///     empty) and `${NAME-default}` (only when unset), as a shell does.
+///     python-dotenv knows only the braced forms, and its `:-` uses the
+///     default only when NAME is unset. A default is itself expanded, to a
+///     depth of 16 (`TooDeep`). `\$` is a literal `$`; a `$` not followed by
+///     a name or `{` stays. A malformed `${` is `BadSubstitution`.
+///   - A reference sees the variables defined on the lines above it, then
+///     `env` (the order is reversed by `env_first`); then `undefined`
+///     applies. Because only lines above count, there are no cycles:
+///     `PATH=$PATH:/opt/bin` reads `PATH` from `env`.
+///   - A name defined twice keeps its first place and takes the last value.
+pub fn dotenv_load(input: &[u8], name: &str, options: &DotenvOptions, env: &Config) -> Result<Config, Error> {
+    let source_name = std::bytes_from_str(name)
+    if len(input) > max_input_len() {
+        return Result::Err(err_at(ErrorKind::TooLarge, &source_name, 0))
+    }
+    var cfg = new_config()
+    let source = add_source(&mut cfg, &source_name)
+    let n = len(input)
+    let empty: bytes = seq_new()
+    var pos = skip_bom(input)
+    var line = 1
+    while pos < n {
+        while pos < n && is_space(input[pos]) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        if input[pos] == '\n' {
+            pos += 1
+            line += 1
+            continue
+        }
+        if input[pos] == '#' {
+            pos = line_end(input, pos)
+            continue
+        }
+        let start_line = line
+        if pos + 6 < n && std::bytes_starts_with_str(input[pos:pos + 6], "export") && is_blank(input[pos + 6]) {
+            pos = skip_space(input, pos + 6)
+        }
+        var k = pos
+        while k < n && !is_space(input[k]) && input[k] != '=' && input[k] != '\n' && input[k] != '#' {
+            k += 1
+        }
+        let key = input[pos:k]
+        if len(key) == 0 {
+            return Result::Err(err_at(ErrorKind::EmptyKey, &source_name, start_line))
+        }
+        for c in key {
+            if !is_env_key_char(c) {
+                return Result::Err(err_full(ErrorKind::BadKey, &source_name, start_line, &empty, key))
+            }
+        }
+        pos = skip_space(input, k)
+        if pos >= n || input[pos] == '\n' || input[pos] == '#' {
+            pos = line_end(input, pos)
+            let at = set_from(&mut cfg, &empty, key, &empty, source, start_line, true)
+            continue
+        }
+        if input[pos] != '=' {
+            return Result::Err(err_full(ErrorKind::MissingSeparator, &source_name, start_line, key, &empty))
+        }
+        pos += 1
+        let after_eq = pos
+        pos = skip_space(input, pos)
+        let had_space = pos > after_eq
+        var value: bytes = seq_new()
+        var undefined_name: bytes = seq_new()
+        var failed = false
+        var kind = ErrorKind::BadSubstitution
+        if pos >= n || input[pos] == '\n' {
+            // An empty value.
+        } else if input[pos] == '#' && had_space {
+            pos = line_end(input, pos)
+        } else if input[pos] == '\'' || input[pos] == '"' {
+            let q = input[pos]
+            var j = pos + 1
+            while j < n && input[j] != q {
+                if input[j] == '\\' && j + 1 < n {
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            if j >= n {
+                return Result::Err(err_full(ErrorKind::UnterminatedQuote, &source_name, start_line, key, &empty))
+            }
+            var raw: bytes = seq_new()
+            append_lf(&mut raw, input[pos + 1:j])
+            line += count_newlines(input[pos + 1:j])
+            if q == '\'' {
+                var i = 0
+                while i < len(raw) {
+                    if raw[i] == '\\' && i + 1 < len(raw) && (raw[i + 1] == '\\' || raw[i + 1] == '\'') {
+                        push(value, raw[i + 1])
+                        i += 2
+                    } else {
+                        push(value, raw[i])
+                        i += 1
+                    }
+                }
+            } else {
+                var p = 0
+                match expand_into(&cfg, env, options, &raw, &mut p, false, true, 0, true, &mut undefined_name, &mut value) {
+                    Ok(v) => { }
+                    Err(e) => {
+                        failed = true
+                        kind = e
+                    }
+                }
+            }
+            pos = skip_space(input, j + 1)
+            if !failed && pos < n && input[pos] != '\n' {
+                if input[pos] == '#' {
+                    pos = line_end(input, pos)
+                } else {
+                    return Result::Err(err_full(ErrorKind::TrailingText, &source_name, line, key, &empty))
+                }
+            }
+        } else {
+            let e = line_end(input, pos)
+            var stop = e
+            for i in pos + 1..e {
+                if input[i] == '#' && is_space(input[i - 1]) {
+                    stop = i
+                    break
+                }
+            }
+            stop = trim_end(input[0:stop], pos)
+            var p = 0
+            let text = std::clone_bytes(input[pos:stop])
+            match expand_into(&cfg, env, options, &text, &mut p, false, false, 0, true, &mut undefined_name, &mut value) {
+                Ok(v) => { }
+                Err(err) => {
+                    failed = true
+                    kind = err
+                }
+            }
+            pos = e
+        }
+        if failed {
+            var name_bytes = std::clone_bytes(key)
+            if len(undefined_name) > 0 {
+                name_bytes = undefined_name
+            }
+            return Result::Err(err_full(kind, &source_name, start_line, &name_bytes, &empty))
+        }
+        let at = set_from(&mut cfg, &empty, key, &value, source, start_line, false)
+    }
+    return Result::Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Java .properties files
+// ---------------------------------------------------------------------------
+
+fn is_java_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == 12
+}
+
+fn skip_java_space(s: &[u8], from: i32) -> i32 {
+    var i = from
+    while i < len(s) && is_java_space(s[i]) {
+        i += 1
+    }
+    return i
+}
+
+// The end of the natural line that starts at or before `from`: the index of
+// its CR or LF, or `len(s)`.
+fn natural_end(s: &[u8], from: i32) -> i32 {
+    var i = from
+    while i < len(s) && s[i] != '\n' && s[i] != '\r' {
+        i += 1
+    }
+    return i
+}
+
+// The start of the next natural line after the terminator at `at`.
+fn next_line(s: &[u8], at: i32) -> i32 {
+    if at >= len(s) {
+        return len(s)
+    }
+    if s[at] == '\r' && at + 1 < len(s) && s[at + 1] == '\n' {
+        return at + 2
+    }
+    return at + 1
+}
+
+// Decode `s` as `Properties.loadConvert` does, appending UTF-8 to `out`.
+// Bytes above 0x7f are Latin-1 characters when `latin1` is set and are
+// copied as they are otherwise. False on a malformed `\uXXXX`.
+fn java_unescape(s: &[u8], latin1: bool, out: &mut bytes) -> bool {
+    var i = 0
+    let n = len(s)
+    var high = -1
+    while i < n {
+        let c = s[i]
+        if c == '\\' && i + 1 < n && s[i + 1] == 'u' {
+            if i + 6 > n {
+                return false
+            }
+            var cp = 0
+            for k in i + 2..i + 6 {
+                let h = hex_value(s[k])
+                if h < 0 {
+                    return false
+                }
+                cp = cp * 16 + h
+            }
+            i += 6
+            if cp >= 55296 && cp < 56320 {
+                if high >= 0 {
+                    append_utf8(out, 65533)
+                }
+                high = cp
+                continue
+            }
+            if cp >= 56320 && cp < 57344 {
+                if high >= 0 {
+                    append_utf8(out, 65536 + (high - 55296) * 1024 + (cp - 56320))
+                    high = -1
+                } else {
+                    append_utf8(out, 65533)
+                }
+                continue
+            }
+            if high >= 0 {
+                append_utf8(out, 65533)
+                high = -1
+            }
+            append_utf8(out, cp)
+            continue
+        }
+        if high >= 0 {
+            append_utf8(out, 65533)
+            high = -1
+        }
+        if c == '\\' && i + 1 < n {
+            let d = s[i + 1]
+            i += 2
+            if d == 't' {
+                push(out, '\t')
+            } else if d == 'n' {
+                push(out, '\n')
+            } else if d == 'r' {
+                push(out, '\r')
+            } else if d == 'f' {
+                push(out, 12)
+            } else if d >= 128 && latin1 {
+                append_utf8(out, d as i32)
+            } else {
+                push(out, d)
+            }
+            continue
+        }
+        if c == '\\' {
+            // A lone backslash at the very end is dropped, as Java does.
+            i += 1
+            continue
+        }
+        if c >= 128 && latin1 {
+            append_utf8(out, c as i32)
+        } else {
+            push(out, c)
+        }
+        i += 1
+    }
+    if high >= 0 {
+        append_utf8(out, 65533)
+    }
+    return true
+}
+
+/// Parse a Java `.properties` file into a `Config`, as
+/// `java.util.Properties.load` reads it.
+///
+///   - Lines end with LF, CR or CRLF. Leading spaces, tabs and form feeds
+///     are skipped; a line whose first other character is `#` or `!` is a
+///     comment; blank lines are skipped.
+///   - A line ending in an odd number of backslashes continues on the next
+///     line, whose leading whitespace is skipped. A comment line does not
+///     continue.
+///   - The key runs to the first unescaped `=`, `:`, space, tab or form
+///     feed. Whitespace, at most one `=` or `:`, and whitespace more follow;
+///     the rest of the line is the value. A line with only a key has the
+///     empty value.
+///   - Escapes in keys and values: `\t`, `\n`, `\r`, `\f`, `\uXXXX` (four
+///     hexadecimal digits, otherwise `BadUnicode`); a backslash before any
+///     other character stands for that character. A `\uXXXX` surrogate pair
+///     becomes one character; a lone surrogate becomes U+FFFD.
+///   - With `latin1` the bytes are ISO 8859-1, as `load(InputStream)` reads
+///     them, and are stored as UTF-8. Without it they are kept as they are
+///     (UTF-8, as `load(Reader)` with a UTF-8 reader; invalid UTF-8 is not
+///     replaced).
+///   - A key is split at its last dot into section and key, so the setting
+///     `server.port` is found by that name whatever the file. A key set
+///     twice keeps its first place and takes the last value.
+pub fn properties_load(input: &[u8], name: &str, latin1: bool) -> Result<Config, Error> {
+    let source_name = std::bytes_from_str(name)
+    if len(input) > max_input_len() {
+        return Result::Err(err_at(ErrorKind::TooLarge, &source_name, 0))
+    }
+    var cfg = new_config()
+    let source = add_source(&mut cfg, &source_name)
+    let n = len(input)
+    var pos = 0
+    if !latin1 {
+        pos = skip_bom(input)
+    }
+    var line = 0
+    while pos < n {
+        line += 1
+        let ls = skip_java_space(input, pos)
+        let le = natural_end(input, ls)
+        if ls >= le || input[ls] == '#' || input[ls] == '!' {
+            pos = next_line(input, le)
+            continue
+        }
+        let start_line = line
+        var logical: bytes = seq_new()
+        var s = ls
+        var e = le
+        while true {
+            var t = e
+            while t > s && input[t - 1] == '\\' {
+                t -= 1
+            }
+            if (e - t) % 2 == 1 {
+                std::append_bytes(&mut logical, input[s:e - 1])
+                pos = next_line(input, e)
+                if pos >= n {
+                    break
+                }
+                line += 1
+                s = skip_java_space(input, pos)
+                e = natural_end(input, s)
+                continue
+            }
+            std::append_bytes(&mut logical, input[s:e])
+            pos = next_line(input, e)
+            break
+        }
+        let limit = len(logical)
+        var key_len = 0
+        var value_start = limit
+        var has_sep = false
+        var escaped = false
+        while key_len < limit {
+            let c = logical[key_len]
+            if (c == '=' || c == ':') && !escaped {
+                value_start = key_len + 1
+                has_sep = true
+                break
+            }
+            if is_java_space(c) && !escaped {
+                value_start = key_len + 1
+                break
+            }
+            if c == '\\' {
+                escaped = !escaped
+            } else {
+                escaped = false
+            }
+            key_len += 1
+        }
+        while value_start < limit {
+            let c = logical[value_start]
+            if !is_java_space(c) {
+                if !has_sep && (c == '=' || c == ':') {
+                    has_sep = true
+                } else {
+                    break
+                }
+            }
+            value_start += 1
+        }
+        var key: bytes = seq_new()
+        var value: bytes = seq_new()
+        if !java_unescape(logical[0:key_len], latin1, &mut key) || !java_unescape(logical[value_start:limit], latin1, &mut value) {
+            let empty: bytes = seq_new()
+            return Result::Err(err_full(ErrorKind::BadUnicode, &source_name, start_line, &key, &empty))
+        }
+        let dot = last_dot(&key)
+        if dot < 0 {
+            let empty: bytes = seq_new()
+            let at = set_from(&mut cfg, &empty, &key, &value, source, start_line, false)
+        } else {
+            let at = set_from(&mut cfg, key[0:dot], key[dot + 1:], &value, source, start_line, false)
+        }
+    }
+    return Result::Ok(cfg)
+}
+
+// Append `s` escaped as `Properties.store` does. `is_key` escapes every
+// space (otherwise only a leading one); `ascii` writes characters outside
+// 0x20-0x7e as `\uXXXX`. False when `ascii` is set and `s` is not UTF-8.
+fn java_escape(s: &[u8], is_key: bool, ascii: bool, out: &mut bytes) -> bool {
+    if ascii {
+        let copy = std::clone_bytes(s)
+        if !is_utf8(copy) {
+            return false
+        }
+    }
+    var i = 0
+    let n = len(s)
+    while i < n {
+        let c = s[i]
+        if c > 61 && c < 127 {
+            if c == '\\' {
+                push(out, '\\')
+            }
+            push(out, c)
+            i += 1
+            continue
+        }
+        if c == ' ' {
+            if i == 0 || is_key {
+                push(out, '\\')
+            }
+            push(out, ' ')
+        } else if c == '\t' {
+            std::append_str(out, "\\t")
+        } else if c == '\n' {
+            std::append_str(out, "\\n")
+        } else if c == '\r' {
+            std::append_str(out, "\\r")
+        } else if c == 12 {
+            std::append_str(out, "\\f")
+        } else if c == '=' || c == ':' || c == '#' || c == '!' {
+            push(out, '\\')
+            push(out, c)
+        } else if ascii && (c < 32 || c > 126) {
+            var cp = c as i32
+            var extra = 0
+            if c >= 240 {
+                cp = cp - 240
+                extra = 3
+            } else if c >= 224 {
+                cp = cp - 224
+                extra = 2
+            } else if c >= 192 {
+                cp = cp - 192
+                extra = 1
+            }
+            for k in 1..extra + 1 {
+                cp = cp * 64 + ((s[i + k] as i32) - 128)
+            }
+            i += extra
+            if cp >= 65536 {
+                let v = cp - 65536
+                append_u_escape(out, 55296 + v / 1024)
+                append_u_escape(out, 56320 + v % 1024)
+            } else {
+                append_u_escape(out, cp)
+            }
+        } else {
+            push(out, c)
+        }
+        i += 1
+    }
+    return true
+}
+
+fn append_u_escape(out: &mut bytes, v: i32) {
+    std::append_str(out, "\\u")
+    var shift = 4096
+    for k in 0..4 {
+        let d = (v / shift) % 16
+        if d < 10 {
+            push(out, (48 + d) as u8)
+        } else {
+            push(out, (55 + d) as u8)
+        }
+        shift = shift / 16
+    }
+}
+
+/// Write `cfg` as a `.properties` file, one `name=value` line per setting
+/// in order, escaped as `Properties.store` escapes them, with LF line
+/// endings and no comment lines. With `ascii`, characters outside 0x20-0x7e
+/// are written as `\uXXXX` (the file is then plain ASCII, readable both as
+/// ISO 8859-1 and as UTF-8); without it they are written as UTF-8. Returns
+/// false when `ascii` is set and a name or value is not valid UTF-8; `out`
+/// then holds the lines before it.
+pub fn properties_write(cfg: &Config, ascii: bool, out: &mut bytes) -> bool {
+    for i in 0..len(cfg.entries) {
+        let e = &cfg.entries[i]
+        var name: bytes = seq_new()
+        append_name(&mut name, &e.section, &e.key)
+        if !java_escape(&name, true, ascii, out) {
+            return false
+        }
+        push(out, '=')
+        if !java_escape(&e.value, false, ascii, out) {
+            return false
+        }
+        push(out, '\n')
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// The environment
+// ---------------------------------------------------------------------------
+
+/// Parse an environment block: `NAME=VALUE` entries separated by NUL bytes,
+/// as `/proc/self/environ` holds them. Each variable becomes a setting
+/// outside any section, named as the variable, with the origin `$NAME`.
+/// An entry without `=` or with an empty name is skipped; for a name given
+/// twice the first is kept, as `getenv` does.
+pub fn env_parse(data: &[u8]) -> Config {
+    var cfg = new_config()
+    let empty: bytes = seq_new()
+    var pos = 0
+    let n = len(data)
+    while pos < n {
+        var end = find_byte(data, 0, pos)
+        if end < 0 {
+            end = n
+        }
+        let eq = find_byte(data[0:end], '=', pos)
+        if eq > pos {
+            let name = data[pos:eq]
+            if find(&cfg, name) < 0 {
+                var source_name: bytes = seq_new()
+                push(source_name, '$')
+                std::append_bytes(&mut source_name, name)
+                let source = add_source(&mut cfg, &source_name)
+                let at = set_from(&mut cfg, &empty, name, data[eq + 1:end], source, 0, false)
+            }
+        }
+        pos = end + 1
+    }
+    return cfg
+}
+
+/// The environment of this process, read from `/proc/self/environ` and
+/// parsed with `env_parse`. This is Linux-only and a snapshot: it is the
+/// environment the process started with. An error has kind `Io`.
+pub fn environ() -> Result<Config, Error> {
+    let data = read_file("/proc/self/environ")?
+    return Result::Ok(env_parse(&data))
+}
+
+/// Map environment variables to settings. Of the settings of `env` outside
+/// any section, those whose name starts with `prefix` are kept; the rest of
+/// the name is split at each `separator` into parts, which are lowered to
+/// ASCII lower case and joined with dots. With prefix `APP_` and separator
+/// `__`, `APP_SERVER__PORT` becomes `server.port` and `APP_LOG_LEVEL`
+/// becomes `log_level`. An empty separator keeps the rest as one part.
+/// Variables whose mapped name would have an empty part (`APP_`,
+/// `APP_A____B`) are skipped. Values, flags and origins are kept.
+pub fn env_map(env: &Config, prefix: &str, separator: &str) -> Config {
+    var out = new_config()
+    let sep = std::bytes_from_str(separator)
+    let pre = std::bytes_from_str(prefix)
+    for i in 0..len(env.entries) {
+        let e = &env.entries[i]
+        if len(e.section) > 0 || len(e.key) <= len(pre) || !std::bytes_eq(e.key[0:len(pre)], &pre) {
+            continue
+        }
+        let rest = e.key[len(pre):]
+        var name: bytes = seq_new()
+        var ok = true
+        var at = 0
+        while true {
+            var stop = -1
+            if len(sep) > 0 {
+                stop = std::bytes_find(rest, &sep, at)
+            }
+            var part_end = stop
+            if stop < 0 {
+                part_end = len(rest)
+            }
+            if part_end == at {
+                ok = false
+                break
+            }
+            if len(name) > 0 {
+                push(name, '.')
+            }
+            append_lower(&mut name, rest[at:part_end])
+            if stop < 0 {
+                break
+            }
+            at = stop + len(sep)
+        }
+        if !ok {
+            continue
+        }
+        var source = -1
+        if e.source >= 0 && e.source < len(env.sources) {
+            source = add_source(&mut out, &env.sources[e.source])
+        }
+        let dot = last_dot(&name)
+        if dot < 0 {
+            let empty: bytes = seq_new()
+            let put = set_entry(&mut out, &empty, &name, &e.value, source, e.line, e.flag, &e.was)
+        } else {
+            let put = set_entry(&mut out, name[0:dot], name[dot + 1:], &e.value, source, e.line, e.flag, &e.was)
+        }
+    }
+    return out
+}
+
+/// Settings from command-line `--set` arguments: each item of `args` is
+/// `NAME=VALUE`, split at the first `=`, the name at its last dot into
+/// section and key. The origin is `--set`. `Err` with kind `BadOverride`
+/// and the item as its value for an item without `=` or with an empty name.
+pub fn overrides(args: &[bytes]) -> Result<Config, Error> {
+    var cfg = new_config()
+    let source_name = std::bytes_from_str("--set")
+    let source = add_source(&mut cfg, &source_name)
+    let empty: bytes = seq_new()
+    for i in 0..len(args) {
+        let a = &args[i]
+        let eq = find_byte(a, '=', 0)
+        if eq <= 0 {
+            return Result::Err(err_full(ErrorKind::BadOverride, &source_name, 0, &empty, a))
+        }
+        let name = a[0:eq]
+        let dot = last_dot(name)
+        if dot < 0 {
+            let at = set_from(&mut cfg, &empty, name, a[eq + 1:], source, 0, false)
+        } else {
+            let at = set_from(&mut cfg, name[0:dot], name[dot + 1:], a[eq + 1:], source, 0, false)
+        }
+    }
+    return Result::Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Schemas
+// ---------------------------------------------------------------------------
+
+/// The type of a setting in a `Schema`; each is checked as the typed getter
+/// of the same name reads it.
+pub enum ValueType {
+    /// Any bytes (`get_str`).
+    Str,
+    /// An integer (`get_i64`), within the field's range.
+    Int,
+    /// A finite number (`get_f64`).
+    Float,
+    /// A boolean word, or a bare flag (`get_bool`).
+    Bool,
+    /// A duration in milliseconds (`get_duration_ms`), within the range.
+    Duration,
+    /// A size in bytes (`get_size_bytes`), within the range.
+    Size,
+    /// A comma-separated list (`get_list`).
+    List,
+    /// One of the field's allowed words (`get_enum`).
+    Enum,
+}
+
+/// One setting a `Schema` describes. Build it with `field` and the
+/// `field_` functions; read the fields freely.
+///
+///   - `name`: the dotted name; `kind`: its type; `help`: one line of help.
+///   - `required`: validation reports `Missing` when it is absent.
+///   - `has_default`, `default`: the value `schema_defaults` gives it.
+///   - `low`, `high`: the inclusive range for `Int`, `Duration` (in
+///     milliseconds) and `Size` (in bytes); `i64_min()` and `i64_max()`
+///     when unbounded.
+///   - `allowed`: the words of an `Enum`.
+///   - `secret`: `dump` masks the value.
+///   - `aliases`: deprecated names that still set this field.
+pub struct Field {
+    name: bytes,
+    kind: ValueType,
+    help: bytes,
+    required: bool,
+    has_default: bool,
+    default: bytes,
+    low: i64,
+    high: i64,
+    allowed: [bytes],
+    secret: bool,
+    aliases: [bytes],
+}
+
+/// A description of the settings a program reads, used to validate a
+/// `Config` and to generate a sample file, documentation and dumps.
+///
+///   - `fields`: in the order they were declared; a field's id is its index.
+///   - `index`: names and aliases to field ids (change it only through the
+///     functions).
+pub struct Schema {
+    fields: [Field],
+    index: Map<i32>,
+}
+
+/// An empty schema.
+pub fn new_schema() -> Schema {
+    return Schema { fields: seq_new(), index: std::map_new() }
+}
+
+/// Declare the setting `name` (a dotted name such as `server.port`) of type
+/// `kind`, with one line of help, and return its id. Declaring a name again
+/// changes its type and help and returns the same id.
+pub fn field(schema: &mut Schema, name: &str, kind: ValueType, help: &str) -> i32 {
+    let n = std::bytes_from_str(name)
+    let at = std::map_index(&schema.index, &n)
+    if at >= 0 {
+        let id = schema.index.values[at]
+        let f = &mut schema.fields[id]
+        if std::bytes_eq(&f.name, &n) {
+            f.kind = kind
+            f.help = std::bytes_from_str(help)
+            return id
+        }
+    }
+    let id = len(schema.fields)
+    push(schema.fields, Field {
+        name: std::clone_bytes(&n),
+        kind: kind,
+        help: std::bytes_from_str(help),
+        required: false,
+        has_default: false,
+        default: seq_new(),
+        low: i64_min(),
+        high: i64_max(),
+        allowed: seq_new(),
+        secret: false,
+        aliases: seq_new(),
+    })
+    let put = std::map_put(&mut schema.index, &n, id)
+    return id
+}
+
+fn valid_field(schema: &Schema, id: i32) -> bool {
+    return id >= 0 && id < len(schema.fields)
+}
+
+/// Make field `id` required. An id that names no field is ignored, here and
+/// in the other `field_` functions.
+pub fn field_required(schema: &mut Schema, id: i32) {
+    if valid_field(schema, id) {
+        schema.fields[id].required = true
+    }
+}
+
+/// Give field `id` a default value, written as it would be in a file.
+pub fn field_default(schema: &mut Schema, id: i32, value: &str) {
+    if valid_field(schema, id) {
+        let f = &mut schema.fields[id]
+        f.has_default = true
+        f.default = std::bytes_from_str(value)
+    }
+}
+
+/// Limit field `id` (`Int`, `Duration` in milliseconds, or `Size` in bytes)
+/// to `low` to `high` inclusive.
+pub fn field_range(schema: &mut Schema, id: i32, low: i64, high: i64) {
+    if valid_field(schema, id) {
+        schema.fields[id].low = low
+        schema.fields[id].high = high
+    }
+}
+
+/// Set the allowed words of an `Enum` field, written as a comma-separated
+/// list (`"debug, info, warn"`, read as `parse_list` reads it).
+pub fn field_allowed(schema: &mut Schema, id: i32, words: &str) {
+    if valid_field(schema, id) {
+        var items: [bytes] = seq_new()
+        let w = std::bytes_from_str(words)
+        let ok = parse_list(&w, &mut items)
+        let f = &mut schema.fields[id]
+        f.allowed = items
+    }
+}
+
+/// Mark field `id` as secret: `dump` shows `********` for its value.
+pub fn field_secret(schema: &mut Schema, id: i32) {
+    if valid_field(schema, id) {
+        schema.fields[id].secret = true
+    }
+}
+
+/// Add `old` as a deprecated name of field `id`. A setting under that name
+/// still sets the field (see `merge_schema`) and validation warns about it.
+/// A name that is already a field or an alias is ignored.
+pub fn field_alias(schema: &mut Schema, id: i32, old: &str) {
+    if !valid_field(schema, id) {
+        return
+    }
+    let n = std::bytes_from_str(old)
+    if std::map_contains(&schema.index, &n) {
+        return
+    }
+    let put = std::map_put(&mut schema.index, &n, id)
+    let f = &mut schema.fields[id]
+    push(f.aliases, n)
+}
+
+/// The id of the field called `name`, or of which `name` is an alias; -1
+/// when there is none.
+pub fn schema_find(schema: &Schema, name: &[u8]) -> i32 {
+    let at = std::map_index(&schema.index, name)
+    if at < 0 {
+        return -1
+    }
+    return schema.index.values[at]
+}
+
+/// The defaults of `schema` as a `Config`, in field order, with the origin
+/// `defaults`: the first layer of a configuration.
+pub fn schema_defaults(schema: &Schema) -> Config {
+    var cfg = new_config()
+    let source_name = std::bytes_from_str("defaults")
+    let source = add_source(&mut cfg, &source_name)
+    let empty: bytes = seq_new()
+    for i in 0..len(schema.fields) {
+        let f = &schema.fields[i]
+        if !f.has_default {
+            continue
+        }
+        let dot = last_dot(&f.name)
+        if dot < 0 {
+            let at = set_from(&mut cfg, &empty, &f.name, &f.default, source, 0, false)
+        } else {
+            let at = set_from(&mut cfg, f.name[0:dot], f.name[dot + 1:], &f.default, source, 0, false)
+        }
+    }
+    return cfg
+}
+
+/// `merge`, renaming deprecated names on the way: a setting of `top` whose
+/// name is an alias in `schema` is set under the field's name, with its
+/// value and origin, and `Entry.was` records the alias so that `validate`
+/// can warn. Use it for each layer, so that an alias in a higher layer
+/// overrides the current name in a lower one.
+pub fn merge_schema(base: &mut Config, top: &Config, schema: &Schema) {
+    for i in 0..len(top.entries) {
+        let e = &top.entries[i]
+        var source = -1
+        if e.source >= 0 && e.source < len(top.sources) {
+            source = add_source(base, &top.sources[e.source])
+        }
+        var name: bytes = seq_new()
+        append_name(&mut name, &e.section, &e.key)
+        let id = schema_find(schema, &name)
+        var renamed = false
+        if id >= 0 {
+            let f = &schema.fields[id]
+            if !std::bytes_eq(&f.name, &name) {
+                renamed = true
+                let dot = last_dot(&f.name)
+                if dot < 0 {
+                    let empty: bytes = seq_new()
+                    let at = set_entry(base, &empty, &f.name, &e.value, source, e.line, e.flag, &name)
+                } else {
+                    let at = set_entry(base, f.name[0:dot], f.name[dot + 1:], &e.value, source, e.line, e.flag, &name)
+                }
+            }
+        }
+        if !renamed {
+            let at = set_entry(base, &e.section, &e.key, &e.value, source, e.line, e.flag, &e.was)
+        }
+    }
+}
+
+// Check `value` against field `f`. The error kind and hint when it fails.
+fn check_field(f: &Field, value: &[u8], flag: bool, hint: &mut bytes) -> Result<bool, ErrorKind> {
+    match f.kind {
+        Str => { return Result::Ok(true) }
+        Int => {
+            match parse_i64(value) {
+                Some(v) => {
+                    if v < f.low || v > f.high {
+                        *hint = range_hint(f.low, f.high, "")
+                        return Result::Err(ErrorKind::OutOfRange)
+                    }
+                    return Result::Ok(true)
+                }
+                None => { return Result::Err(ErrorKind::NotInteger) }
+            }
+        }
+        Float => {
+            match parse_f64(value) {
+                Some(v) => { return Result::Ok(true) }
+                None => { return Result::Err(ErrorKind::NotNumber) }
+            }
+        }
+        Bool => {
+            if flag {
+                return Result::Ok(true)
+            }
+            match parse_bool(value) {
+                Some(v) => { return Result::Ok(true) }
+                None => { return Result::Err(ErrorKind::NotBool) }
+            }
+        }
+        Duration => {
+            match parse_duration_ms(value) {
+                Some(v) => {
+                    if v < f.low || v > f.high {
+                        *hint = range_hint(f.low, f.high, "ms")
+                        return Result::Err(ErrorKind::OutOfRange)
+                    }
+                    return Result::Ok(true)
+                }
+                None => { return Result::Err(ErrorKind::NotDuration) }
+            }
+        }
+        Size => {
+            match parse_size_bytes(value) {
+                Some(v) => {
+                    if v < f.low || v > f.high {
+                        *hint = range_hint(f.low, f.high, "bytes")
+                        return Result::Err(ErrorKind::OutOfRange)
+                    }
+                    return Result::Ok(true)
+                }
+                None => { return Result::Err(ErrorKind::NotSize) }
+            }
+        }
+        List => {
+            var items: [bytes] = seq_new()
+            if parse_list(value, &mut items) {
+                return Result::Ok(true)
+            }
+            return Result::Err(ErrorKind::NotList)
+        }
+        Enum => {
+            let s = skip_space(value, 0)
+            let e = trim_end(value, s)
+            for k in 0..len(f.allowed) {
+                let word = &f.allowed[k]
+                if std::bytes_eq_ignore_ascii_case(value[s:e], word) {
+                    return Result::Ok(true)
+                }
+            }
+            var words: bytes = seq_new()
+            for k in 0..len(f.allowed) {
+                if k > 0 {
+                    std::append_str(&mut words, ", ")
+                }
+                let word = &f.allowed[k]
+                std::append_bytes(&mut words, word)
+            }
+            *hint = words
+            return Result::Err(ErrorKind::NotAllowed)
+        }
+    }
+}
+
+// The edit distance between `a` and `b` (insertions, deletions and
+// substitutions), or a large number when either is longer than 100 bytes.
+fn edit_distance(a: &[u8], b: &[u8]) -> i32 {
+    let n = len(a)
+    let m = len(b)
+    if n > 100 || m > 100 {
+        return 1000
+    }
+    var prev: [i32] = seq_new()
+    var cur: [i32] = seq_new()
+    for j in 0..m + 1 {
+        push(prev, j)
+        push(cur, 0)
+    }
+    for i in 1..n + 1 {
+        cur[0] = i
+        for j in 1..m + 1 {
+            var cost = 1
+            if a[i - 1] == b[j - 1] {
+                cost = 0
+            }
+            var best = prev[j - 1] + cost
+            if prev[j] + 1 < best {
+                best = prev[j] + 1
+            }
+            if cur[j - 1] + 1 < best {
+                best = cur[j - 1] + 1
+            }
+            cur[j] = best
+        }
+        for j in 0..m + 1 {
+            prev[j] = cur[j]
+        }
+    }
+    return prev[m]
+}
+
+// The field name closest to `name`, if one is close enough to suggest: an
+// edit distance of at most 1 for names up to 4 bytes, 2 up to 10, and 3
+// beyond.
+fn suggest(schema: &Schema, name: &[u8]) -> bytes {
+    var limit = 3
+    if len(name) <= 4 {
+        limit = 1
+    } else if len(name) <= 10 {
+        limit = 2
+    }
+    var best = -1
+    var best_d = limit + 1
+    for i in 0..len(schema.fields) {
+        let f = &schema.fields[i]
+        let d = edit_distance(name, &f.name)
+        if d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    if best < 0 {
+        let none: bytes = seq_new()
+        return none
+    }
+    let f = &schema.fields[best]
+    return std::clone_bytes(&f.name)
+}
+
+fn field_present(schema: &Schema, cfg: &Config, id: i32) -> bool {
+    let f = &schema.fields[id]
+    if find(cfg, &f.name) >= 0 {
+        return true
+    }
+    for k in 0..len(f.aliases) {
+        let a = &f.aliases[k]
+        if find(cfg, a) >= 0 {
+            return true
+        }
+    }
+    return false
+}
+
+/// Check `cfg` against `schema` and return every problem, in order: for
+/// each setting in store order, `Unknown` (with the nearest field name as
+/// `hint`, when one is close), `Deprecated` (a warning: the setting uses an
+/// alias, now or before `merge_schema` renamed it; `hint` is the current
+/// name) and a type or range error (`NotInteger`, `OutOfRange` with the
+/// range as `hint`, `NotAllowed` with the words, ...); then `Missing` for
+/// each required field that is absent, in field order. Every problem about
+/// a setting carries its name, value and origin. An empty result means the
+/// configuration is valid; `is_warning` tells warnings apart.
+pub fn validate(schema: &Schema, cfg: &Config) -> [Error] {
+    var problems: [Error] = seq_new()
+    for i in 0..len(cfg.entries) {
+        var name: bytes = seq_new()
+        var was: bytes = seq_new()
+        var value: bytes = seq_new()
+        var flag = false
+        {
+            let e = &cfg.entries[i]
+            append_name(&mut name, &e.section, &e.key)
+            was = std::clone_bytes(&e.was)
+            flag = e.flag
+        }
+        var id = schema_find(schema, &name)
+        if id < 0 && cfg.ignore_case {
+            for k in 0..len(schema.fields) {
+                let f = &schema.fields[k]
+                if std::bytes_eq_ignore_ascii_case(&f.name, &name) {
+                    id = k
+                    break
+                }
+            }
+        }
+        if id < 0 {
+            var err = bad_value(cfg, i, ErrorKind::Unknown)
+            err.hint = suggest(schema, &name)
+            push(problems, err)
+            continue
+        }
+        let f = &schema.fields[id]
+        if len(was) > 0 || !std::bytes_eq_ignore_ascii_case(&f.name, &name) {
+            var err = bad_value(cfg, i, ErrorKind::Deprecated)
+            if len(was) > 0 {
+                err.name = was
+            }
+            err.hint = std::clone_bytes(&f.name)
+            push(problems, err)
+        }
+        var hint: bytes = seq_new()
+        var failed = false
+        var kind = ErrorKind::Missing
+        {
+            let e = &cfg.entries[i]
+            match check_field(f, &e.value, flag, &mut hint) {
+                Ok(v) => { }
+                Err(k) => {
+                    failed = true
+                    kind = k
+                }
+            }
+        }
+        if failed {
+            var err = bad_value(cfg, i, kind)
+            err.hint = hint
+            push(problems, err)
+        }
+    }
+    let empty: bytes = seq_new()
+    for id in 0..len(schema.fields) {
+        let f = &schema.fields[id]
+        if f.required && !field_present(schema, cfg, id) {
+            push(problems, err_full(ErrorKind::Missing, &empty, 0, &f.name, &empty))
+        }
+    }
+    return problems
+}
+
+/// Append each problem to `out` as `render_error` writes it, one per line,
+/// and return the number that are errors rather than warnings.
+pub fn render_problems(problems: &[Error], out: &mut bytes) -> i32 {
+    var errors = 0
+    for i in 0..len(problems) {
+        let p = &problems[i]
+        render_error(p, out)
+        push(out, '\n')
+        if !is_warning(p) {
+            errors += 1
+        }
+    }
+    return errors
+}
+
+// Append a short description of the field's type: `integer, 1 to 65535`.
+fn append_type_text(f: &Field, out: &mut bytes) {
+    var unit = ""
+    match f.kind {
+        Str => { std::append_str(out, "string") }
+        Int => { std::append_str(out, "integer") }
+        Float => { std::append_str(out, "number") }
+        Bool => { std::append_str(out, "boolean") }
+        Duration => {
+            std::append_str(out, "duration")
+            unit = "ms"
+        }
+        Size => {
+            std::append_str(out, "size")
+            unit = "bytes"
+        }
+        List => { std::append_str(out, "list") }
+        Enum => {
+            std::append_str(out, "one of ")
+            for k in 0..len(f.allowed) {
+                if k > 0 {
+                    std::append_str(out, ", ")
+                }
+                let word = &f.allowed[k]
+                append_text(out, word)
+            }
+        }
+    }
+    if f.low != i64_min() || f.high != i64_max() {
+        std::append_str(out, ", ")
+        let r = range_hint(f.low, f.high, &unit)
+        std::append_bytes(out, &r)
+    }
+}
+
+// The fields grouped by section (the part of the name before the last dot),
+// fields outside any section first, then sections in order of first use.
+fn field_groups(schema: &Schema) -> Map<[i32]> {
+    var groups: Map<[i32]> = std::map_new()
+    let empty: bytes = seq_new()
+    let none: [i32] = seq_new()
+    let first = std::map_index_or_put(&mut groups, &empty, none)
+    for i in 0..len(schema.fields) {
+        let f = &schema.fields[i]
+        var dot = last_dot(&f.name)
+        if dot < 0 {
+            dot = 0
+        }
+        let fresh: [i32] = seq_new()
+        let at = std::map_index_or_put(&mut groups, f.name[0:dot], fresh)
+        let g = &mut groups.values[at]
+        push(g, i)
+    }
+    return groups
+}
+
+/// Append a sample INI file for `schema` to `out`: fields grouped under
+/// their section headers, each preceded by `;` comment lines with its help
+/// and type (and `required`, `secret`, deprecated names). A field with a
+/// default is written `key = default`; one without is commented out
+/// (`;key =`). The result parses with `ini_options()`.
+pub fn sample_ini(schema: &Schema, out: &mut bytes) {
+    let groups = field_groups(schema)
+    let o = ini_options()
+    let nl = std::bytes_from_str("\n")
+    let indent = std::bytes_from_str("    ")
+    var first = true
+    for g in 0..std::map_len(&groups) {
+        let members = &groups.values[g]
+        if len(members) == 0 {
+            continue
+        }
+        if g > 0 {
+            if !first {
+                push(out, '\n')
+            }
+            var head: bytes = seq_new()
+            if ini_header(&o, &groups.keys[g], &mut head) {
+                std::append_bytes(out, &head)
+                push(out, '\n')
+            }
+        }
+        for m in 0..len(members) {
+            if m > 0 {
+                push(out, '\n')
+            }
+            first = false
+            let f = &schema.fields[members[m]]
+            var dot = last_dot(&f.name)
+            var key_start = dot + 1
+            if dot < 0 {
+                key_start = 0
+            }
+            if len(f.help) > 0 {
+                std::append_str(out, "; ")
+                append_text(out, &f.help)
+                push(out, '\n')
+            }
+            std::append_str(out, "; ")
+            append_type_text(f, out)
+            if f.required {
+                std::append_str(out, "; required")
+            }
+            if f.secret {
+                std::append_str(out, "; secret")
+            }
+            for k in 0..len(f.aliases) {
+                if k == 0 {
+                    std::append_str(out, "; formerly ")
+                } else {
+                    std::append_str(out, ", ")
+                }
+                let a = &f.aliases[k]
+                append_text(out, a)
+            }
+            push(out, '\n')
+            if !f.has_default {
+                push(out, ';')
+            }
+            std::append_bytes(out, f.name[key_start:])
+            std::append_str(out, " =")
+            if f.has_default && len(f.default) > 0 {
+                push(out, ' ')
+                let ok = ini_encode(&o, &f.default, &nl, &indent, out)
+            }
+            push(out, '\n')
+        }
+    }
+}
+
+// Append `text` for a Markdown table cell: `|` escaped, newlines as spaces.
+fn append_cell(out: &mut bytes, text: &[u8]) {
+    for c in text {
+        if c == '|' {
+            std::append_str(out, "\\|")
+        } else if c == '\n' || c == '\r' {
+            push(out, ' ')
+        } else {
+            push(out, c)
+        }
+    }
+}
+
+// Append `text` as inline code for a Markdown table cell.
+fn append_code_cell(out: &mut bytes, text: &[u8]) {
+    var ticks = false
+    for c in text {
+        if c == '`' {
+            ticks = true
+        }
+    }
+    if ticks {
+        std::append_str(out, "`` ")
+        append_cell(out, text)
+        std::append_str(out, " ``")
+    } else {
+        push(out, '`')
+        append_cell(out, text)
+        push(out, '`')
+    }
+}
+
+/// The environment variable that `env_map(env, prefix, "__")` maps to the
+/// setting `name`: the prefix, then the name in ASCII upper case with each
+/// dot written as `__` (`APP_` and `server.port` give `APP_SERVER__PORT`).
+pub fn env_name(prefix: &str, name: &[u8]) -> bytes {
+    var out = std::bytes_from_str(prefix)
+    for c in name {
+        if c == '.' {
+            std::append_str(&mut out, "__")
+        } else if c >= 'a' && c <= 'z' {
+            push(out, c - 32)
+        } else {
+            push(out, c)
+        }
+    }
+    return out
+}
+
+/// Append a Markdown table documenting `schema` to `out`, one row per field
+/// in order: setting, type, default, description (with `Required.`,
+/// `Secret.` and deprecated names). With a non-empty `env_prefix` a column
+/// gives each field's environment variable (see `env_name`).
+pub fn markdown_table(schema: &Schema, env_prefix: &str, out: &mut bytes) {
+    let with_env = len(env_prefix) > 0
+    std::append_str(out, "| Setting | Type | Default |")
+    if with_env {
+        std::append_str(out, " Environment |")
+    }
+    std::append_str(out, " Description |\n|---|---|---|")
+    if with_env {
+        std::append_str(out, "---|")
+    }
+    std::append_str(out, "---|\n")
+    for i in 0..len(schema.fields) {
+        let f = &schema.fields[i]
+        std::append_str(out, "| ")
+        append_code_cell(out, &f.name)
+        std::append_str(out, " | ")
+        var t: bytes = seq_new()
+        append_type_text(f, &mut t)
+        append_cell(out, &t)
+        std::append_str(out, " | ")
+        if f.has_default {
+            if f.secret {
+                std::append_str(out, "(hidden)")
+            } else {
+                append_code_cell(out, &f.default)
+            }
+        }
+        std::append_str(out, " |")
+        if with_env {
+            push(out, ' ')
+            let v = env_name(env_prefix, &f.name)
+            append_code_cell(out, &v)
+            std::append_str(out, " |")
+        }
+        push(out, ' ')
+        append_cell(out, &f.help)
+        if f.required {
+            if len(f.help) > 0 {
+                push(out, ' ')
+            }
+            std::append_str(out, "Required.")
+        }
+        if f.secret {
+            std::append_str(out, " Secret.")
+        }
+        for k in 0..len(f.aliases) {
+            if k == 0 {
+                std::append_str(out, " Formerly ")
+            } else {
+                std::append_str(out, ", ")
+            }
+            let a = &f.aliases[k]
+            append_code_cell(out, a)
+            if k == len(f.aliases) - 1 {
+                push(out, '.')
+            }
+        }
+        std::append_str(out, " |\n")
+    }
+}
+
+/// Whether a setting called `name` looks like it holds a secret: its last
+/// part contains, ignoring ASCII case, `password`, `passwd`, `secret`,
+/// `token`, `apikey`, `api_key`, `private_key` or `credential`.
+pub fn looks_secret(name: &[u8]) -> bool {
+    var start = last_dot(name) + 1
+    if start < 0 {
+        start = 0
+    }
+    var low: bytes = seq_new()
+    append_lower(&mut low, name[start:])
+    let words = "password passwd secret token apikey api_key private_key credential"
+    var w: bytes = seq_new()
+    for i in 0..len(words) + 1 {
+        if i == len(words) || words[i] == ' ' {
+            if std::bytes_find(&low, &w, 0) >= 0 {
+                return true
+            }
+            w = seq_new()
+        } else {
+            push(w, words[i])
+        }
+    }
+    return false
+}
+
+/// Append every setting of `cfg` to `out`, one per line in store order, as
+/// `name = value  # origin`, names padded to one width. A value is shown as
+/// it is when it is printable UTF-8 without outer spaces, and quoted with
+/// escapes otherwise. The value of a field marked secret in `schema`, or of
+/// a setting whose name `looks_secret`, is shown as `********`. A bare flag
+/// is shown as its name alone.
+pub fn dump(cfg: &Config, schema: &Schema, out: &mut bytes) {
+    var width = 0
+    var names: [bytes] = seq_new()
+    for i in 0..len(cfg.entries) {
+        var name: bytes = seq_new()
+        let ok = entry_name(cfg, i, &mut name)
+        if len(name) > width && len(name) <= 40 {
+            width = len(name)
+        }
+        push(names, name)
+    }
+    for i in 0..len(cfg.entries) {
+        let name = &names[i]
+        let e = &cfg.entries[i]
+        var shown: bytes = seq_new()
+        append_plain(&mut shown, name)
+        std::append_bytes(out, &shown)
+        var pad = len(shown)
+        while pad < width {
+            push(out, ' ')
+            pad += 1
+        }
+        if !e.flag {
+            std::append_str(out, " = ")
+            var secret = looks_secret(name)
+            let id = schema_find(schema, name)
+            if id >= 0 && schema.fields[id].secret {
+                secret = true
+            }
+            if secret {
+                std::append_str(out, "********")
+            } else {
+                let copy = std::clone_bytes(&e.value)
+                var plain = is_utf8(copy) && len(e.value) > 0
+                for c in &e.value {
+                    if *c < 32 || *c == 127 {
+                        plain = false
+                    }
+                }
+                if plain && (is_space(e.value[0]) || is_space(e.value[len(e.value) - 1]) || e.value[0] == '"') {
+                    plain = false
+                }
+                if plain {
+                    std::append_bytes(out, &e.value)
+                } else {
+                    append_quoted_full(out, &e.value)
+                }
+            }
+        }
+        std::append_str(out, "  # ")
+        let ok = entry_origin(cfg, i, out)
+        push(out, '\n')
+    }
+}
+
+// `append_quoted` without the 80-byte cut.
+fn append_quoted_full(out: &mut bytes, value: &[u8]) {
+    let copy = std::clone_bytes(value)
+    let utf8 = is_utf8(copy)
+    push(out, '"')
+    for c in value {
+        if c == '"' || c == '\\' {
+            push(out, '\\')
+            push(out, c)
+        } else if c == '\n' {
+            std::append_str(out, "\\n")
+        } else if c == '\t' {
+            std::append_str(out, "\\t")
+        } else if c < 32 || c == 127 || (c >= 128 && !utf8) {
+            std::append_str(out, "\\x")
+            push(out, hex_digit((c as i32) / 16))
+            push(out, hex_digit((c as i32) % 16))
+        } else {
+            push(out, c)
+        }
+    }
+    push(out, '"')
+}
+
+// ---------------------------------------------------------------------------
+// Layering
+// ---------------------------------------------------------------------------
+
+/// Where `load_layered` reads a configuration from. Start from `sources()`
+/// and set fields; an empty path or prefix leaves that layer out.
+///
+///   - `ini_path`, `ini`: an INI file and its dialect.
+///   - `dotenv_path`, `dotenv`: a `.env` file and its dialect; its variables
+///     are mapped with `env_prefix` and `env_separator`, as the
+///     environment's are.
+///   - `env_prefix`, `env_separator`: which environment variables are
+///     settings and how their names map (`env_map`); default separator `__`.
+///   - `overrides`: `NAME=VALUE` items from the command line (`overrides`).
+///   - `skip_missing`: a file that does not exist is left out rather than
+///     an `Io` error.
+pub struct Sources {
+    ini_path: bytes,
+    ini: IniOptions,
+    dotenv_path: bytes,
+    dotenv: DotenvOptions,
+    env_prefix: bytes,
+    env_separator: bytes,
+    overrides: [bytes],
+    skip_missing: bool,
+}
+
+/// Sources with no files, no environment prefix and no overrides, the
+/// default dialects, separator `__`, and `skip_missing` on.
+pub fn sources() -> Sources {
+    return Sources {
+        ini_path: seq_new(),
+        ini: ini_options(),
+        dotenv_path: seq_new(),
+        dotenv: dotenv_options(),
+        env_prefix: seq_new(),
+        env_separator: std::bytes_from_str("__"),
+        overrides: seq_new(),
+        skip_missing: true,
+    }
+}
+
+// Read the file at `path`. Ok(None) when it does not exist and `skip` is set.
+fn read_layer(path: &bytes, skip: bool) -> Result<Option<bytes>, Error> {
+    match fs::read_all_bytes(path) {
+        Ok(data) => { return Result::Ok(Option::Some(data)) }
+        Err(e) => {
+            var code = 0
+            match e {
+                Os(n) => { code = n }
+                _ => { }
+            }
+            if code == 2 && skip {
+                return Result::Ok(Option::None)
+            }
+            return Result::Err(err_at(ErrorKind::Io, path, code))
+        }
+    }
+}
+
+/// Build a configuration in the documented layer order, each layer
+/// overriding the ones before it:
+///
+///     schema defaults <- INI file <- .env file <- environment <- --set
+///
+/// Each layer is laid on with `merge_schema`, so deprecated names are
+/// renamed and every setting keeps the origin of the layer that set it.
+/// `env` is the environment (normally `environ()`); it is used for the
+/// environment layer and for `$VAR` references in the `.env` file. The
+/// result is not validated: call `validate` next. An error is the first
+/// read or parse error.
+pub fn load_layered(schema: &Schema, src: &Sources, env: &Config) -> Result<Config, Error> {
+    var cfg = schema_defaults(schema)
+    if len(src.ini_path) > 0 {
+        match read_layer(&src.ini_path, src.skip_missing)? {
+            Some(data) => {
+                let copy = std::clone_bytes(&src.ini_path)
+                let path = to_str_lossy(copy)
+                let layer = ini_load(&data, &path, &src.ini)?
+                merge_schema(&mut cfg, &layer, schema)
+            }
+            None => { }
+        }
+    }
+    let prefix = to_str_lossy(std::clone_bytes(&src.env_prefix))
+    let separator = to_str_lossy(std::clone_bytes(&src.env_separator))
+    if len(src.dotenv_path) > 0 {
+        match read_layer(&src.dotenv_path, src.skip_missing)? {
+            Some(data) => {
+                let copy = std::clone_bytes(&src.dotenv_path)
+                let path = to_str_lossy(copy)
+                let vars = dotenv_load(&data, &path, &src.dotenv, env)?
+                let layer = env_map(&vars, &prefix, &separator)
+                merge_schema(&mut cfg, &layer, schema)
+            }
+            None => { }
+        }
+    }
+    if len(src.env_prefix) > 0 {
+        let layer = env_map(env, &prefix, &separator)
+        merge_schema(&mut cfg, &layer, schema)
+    }
+    if len(src.overrides) > 0 {
+        let layer = overrides(&src.overrides)?
+        merge_schema(&mut cfg, &layer, schema)
+    }
+    return Result::Ok(cfg)
+}
+
+// `b` as text; bytes that are not UTF-8 become `?`.
+fn to_str_lossy(b: bytes) -> str {
+    if is_utf8(b) {
+        return to_str(b)
+    }
+    var out: bytes = seq_new()
+    for c in &b {
+        if *c < 128 {
+            push(out, *c)
+        } else {
+            push(out, '?')
+        }
+    }
+    return to_str(out)
+}
